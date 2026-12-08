@@ -1735,7 +1735,7 @@ mod tests {
             18766,
             "tok_abc",
             true,
-            18766,
+            18767,
             "tok_abc"
         ));
         assert!(!should_skip_mcp_rebind(

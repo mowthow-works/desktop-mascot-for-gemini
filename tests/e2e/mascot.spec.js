@@ -60,15 +60,15 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
               return window.__MOCK_MCP_STATUS__ || {
                 enabled: false,
                 running: false,
-                port: 18765,
-                endpoint_url: 'http://127.0.0.1:18765/mcp',
+                port: 18766,
+                endpoint_url: 'http://127.0.0.1:18766/mcp',
                 auth_token: '',
                 last_error: null,
                 active_job_id: null,
               };
             }
             if (cmd === 'update_mcp_config') {
-              const port = Number(args?.port) || 18765;
+              const port = Number(args?.port) || 18766;
               const enabled = !!args?.enabled;
               const prevToken = window.__MOCK_MCP_STATUS__?.auth_token || '';
               const authToken = enabled && !prevToken ? 'generated_mcp_token_abc123' : prevToken;
@@ -87,8 +87,8 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
               const cur = window.__MOCK_MCP_STATUS__ || {
                 enabled: true,
                 running: true,
-                port: 18765,
-                endpoint_url: 'http://127.0.0.1:18765/mcp',
+                port: 18766,
+                endpoint_url: 'http://127.0.0.1:18766/mcp',
               };
               window.__MOCK_MCP_STATUS__ = {
                 ...cur,
@@ -697,7 +697,7 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
 
     await expect(page.locator('#toggle-mcp-enabled')).not.toBeChecked();
     await expect(page.locator('#mcp-status-badge')).toHaveText('停止中');
-    await expect(page.locator('#input-mcp-port')).toHaveValue('18765');
+    await expect(page.locator('#input-mcp-port')).toHaveValue('18766');
 
     // 有効化してポートを変更して保存
     await page.locator('label.toggle-switch:has(#toggle-mcp-enabled)').click();
