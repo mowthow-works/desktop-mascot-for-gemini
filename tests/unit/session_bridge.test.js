@@ -797,25 +797,25 @@ describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
     expect(resWorking.statusText).toBe('作業中');
   });
 
-  it('installExternalLinkInterceptor (Issue #85): facebook.com/aymh/redirect-cycle や auth.meta.com では外部ブラウザを起動せず、一般外部リンクのみ __GEMINI_OPEN_URL__ を通知する', () => {
+  it('installExternalLinkInterceptor (Issue #85): Google 認証系ホストでは外部ブラウザを起動せず、一般外部リンクのみ __GEMINI_OPEN_URL__ を通知する', () => {
     document.title = 'Gemini - Session';
     document.body.innerHTML = `
-      <a id="fb-aymh" href="https://www.facebook.com/aymh/redirect-cycle/?t=6&rcs=ATo806d3wC1vcNNPssa">FB Redirect</a>
-      <a id="meta-auth" href="https://auth.meta.com/login">Meta Auth</a>
-      <a id="ext-link" href="https://github.com/mowthow-works/desktop-mascot-for-muse">GitHub</a>
+      <a id="g-signin" href="https://accounts.google.com/v3/signin/identifier?continue=https://gemini.google.com/app">Google Signin</a>
+      <a id="g-login" href="https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app">Google Login</a>
+      <a id="ext-link" href="https://github.com/mowthow-works/desktop-mascot-for-gemini">GitHub</a>
     `;
 
-    document.getElementById('fb-aymh').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    document.getElementById('g-signin').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
     expect(document.title).toBe('Gemini - Session');
 
-    document.getElementById('meta-auth').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    document.getElementById('g-login').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
     expect(document.title).toBe('Gemini - Session');
 
-    window.open('https://www.facebook.com/aymh/redirect-cycle/?t=6&rcs=dummy', '_blank');
+    window.open('https://accounts.google.com/v3/signin/identifier?continue=https://gemini.google.com/app', '_blank');
     expect(document.title).toBe('Gemini - Session');
 
     document.getElementById('ext-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
-    expect(document.title).toBe('__GEMINI_OPEN_URL__:https://github.com/mowthow-works/desktop-mascot-for-muse');
+    expect(document.title).toBe('__GEMINI_OPEN_URL__:https://github.com/mowthow-works/desktop-mascot-for-gemini');
   });
 
   it('getMessagesMeta (Issue #86): limit を超える件数でも DOM 総件数と末尾 user/assistant インデックスを正確に返す', async () => {
