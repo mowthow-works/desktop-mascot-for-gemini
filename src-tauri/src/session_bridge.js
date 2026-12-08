@@ -1,0 +1,1523 @@
+/**
+ * session_bridge.js
+ *
+ * Gemini Web (https://gemini.google.com/app) のセッション WebView 内で実行される DOM 調査・操作スクリプト。
+ * 設計書 §4・§16・§17 に従い、DOM セレクタとリモート処理はすべて本ファイルに集約されます。
+ *
+ * 通信方式: Document Title Bridge (即時通信 + チャンク分割ハンドシェイク Pull)
+ */
+
+window.__GEMINI_STORE__ = window.__GEMINI_STORE__ || {};
+window.__GEMINI_CACHED_LIMIT__ = window.__GEMINI_CACHED_LIMIT__ || null;
+window.__GEMINI_SESSION_VISIBLE__ = window.__GEMINI_SESSION_VISIBLE__ || false;
+window.__GEMINI_FETCHING_LIMIT__ = window.__GEMINI_FETCHING_LIMIT__ || false;
+
+/**
+ * §17.2 セレクタの多重化定義
+ * アクセシビリティ向け属性 (aria-label, placeholder, .sr-only) を最優先し、
+ * 変更されやすいクラス名 (hatch-*, group/msg) は予備候補として定義。
+ */
+const SELECTORS = {
+  avatarVideo: [
+    'video[src^="blob:"]',
+    'video'
+  ],
+  messageItems: [
+    '[class*="group/msg"]',
+    'main [ data-message-id ]'
+  ],
+  messageBubble: [
+    '.prose',
+    '[class*="hatch-chat-groupable-bubble"]'
+  ],
+  chatInput: [
+    'textarea[placeholder*="メッセージ"]',
+    'textarea[aria-label*="メッセージ"]',
+    '[role="textbox"][aria-label*="メッセージ"]',
+    'main textarea',
+    'textarea:not([readonly])'
+  ],
+  sendButton: [
+    'button[aria-label="送信"]:not([disabled])',
+    'button[aria-label*="送信"]:not([disabled])',
+    'button[aria-label*="send" i]:not([disabled])',
+    'button[type="submit"]:not([disabled])'
+  ],
+  settingsButton: [
+    'button[aria-label="設定"]',
+    'button[aria-label*="設定"]',
+    'button[title*="設定"]',
+    'a[aria-label="設定"]',
+    'a[aria-label*="設定"]',
+    'a[title*="設定"]',
+    'button[aria-label*="settings" i]',
+    'button[title*="settings" i]',
+    'a[aria-label*="settings" i]',
+    'a[title*="settings" i]',
+    'button.hatch-dock-reveal-item[aria-label*="設定"]',
+    '[role="button"][aria-label*="設定"]',
+    '[role="button"][aria-label*="settings" i]',
+    '[data-testid*="settings" i]'
+  ],
+  chatNavButton: [
+    'button[aria-label="チャット"]',
+    'button[aria-label*="チャット"]',
+    'a[aria-label="チャット"]',
+    'a[aria-label*="チャット"]',
+    'button[aria-label*="chat" i]',
+    'a[aria-label*="chat" i]'
+  ],
+  modalCloseButton: [
+    '[role="dialog"] button[aria-label="閉じる"]',
+    '[role="dialog"] button[aria-label*="閉じる"]',
+    '[role="dialog"] button[aria-label*="close" i]',
+    'button[aria-label="閉じる"]',
+    'button[aria-label*="close" i]'
+  ]
+};
+
+function queryFirst(candidates, root = document) {
+  for (const sel of candidates) {
+    try {
+      const el = root.querySelector(sel);
+      if (el) return { el, selector: sel };
+    } catch (_) {}
+  }
+  return { el: null, selector: null };
+}
+
+function queryAllFirst(candidates, root = document) {
+  for (const sel of candidates) {
+    try {
+      const list = Array.from(root.querySelectorAll(sel));
+      if (list.length > 0) return { list, selector: sel };
+    } catch (_) {}
+  }
+  // フォールバック: sr-only で「自分:」「アシスタントメッセージ:」を持つ要素の親
+  try {
+    const srSpans = Array.from(root.querySelectorAll('span.sr-only')).filter(s => {
+      const t = (s.textContent || '').trim();
+      return t.startsWith('自分:') || t.startsWith('アシスタントメッセージ:');
+    });
+    if (srSpans.length > 0) {
+      return {
+        list: srSpans.map(s => s.parentElement).filter(Boolean),
+        selector: 'span.sr-only->parentElement'
+      };
+    }
+  } catch (_) {}
+  return { list: [], selector: null };
+}
+
+/**
+ * 回答生成中の停止ボタンが有効状態で存在するか検出する (Issue #63)
+ * "Desktop" 等の無関係な単語に含まれる "stop" 部分一致での誤検出を防ぐため単語境界で判定する。
+ */
+function findActiveStopButton() {
+  const buttons = document.querySelectorAll('button[aria-label], button[title]');
+  for (const btn of buttons) {
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.hidden) continue;
+    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(btn) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+    const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''}`.trim();
+    if (!label) continue;
+    if (/停止/.test(label) || /(?:^|[\s_-])stop(?:$|[\s_-])/i.test(label)) {
+      return btn;
+    }
+  }
+  return null;
+}
+
+function triggerReactClick(el) {
+  if (!el) return;
+  try { el.click(); } catch (_) {}
+  const opts = { bubbles: true, cancelable: true };
+  try {
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerdown', opts));
+    }
+    el.dispatchEvent(new MouseEvent('mousedown', opts));
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerup', opts));
+    }
+    el.dispatchEvent(new MouseEvent('mouseup', opts));
+    el.dispatchEvent(new MouseEvent('click', opts));
+  } catch (_) {}
+  const reactKey = Object.keys(el).find(k => k.startsWith('__reactProps$'));
+  if (reactKey && typeof el[reactKey]?.onClick === 'function') {
+    try {
+      el[reactKey].onClick({
+        preventDefault() {},
+        stopPropagation() {},
+        currentTarget: el,
+        target: el,
+        nativeEvent: new MouseEvent('click')
+      });
+    } catch (_) {}
+  }
+}
+
+function isElementVisible(el) {
+  if (!el || el.hidden) return false;
+  if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+  const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+  if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+  return true;
+}
+
+function hasOpenDialog() {
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'));
+  return dialogs.some(isElementVisible);
+}
+
+function isInsideChatContent(el) {
+  return !!el && !!el.closest('[class*="prose" i], [class*="group/msg" i], [role="log"], textarea');
+}
+
+function getUsageLimitScopes() {
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).filter(
+    isElementVisible
+  );
+  if (dialogs.length > 0) {
+    return dialogs.reverse();
+  }
+  const pathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
+  if (/^\/settings(?:\/|$)/i.test(pathname) && document.body) {
+    return [document.body];
+  }
+  return [];
+}
+
+function extractScopeLimitText(scope) {
+  if (!scope) return '';
+  if (scope === document.body) {
+    const clone = scope.cloneNode(true);
+    clone
+      .querySelectorAll('[class*="prose" i], [class*="group/msg" i], [role="log"], textarea')
+      .forEach((node) => node.remove());
+    return clone.innerText || clone.textContent || '';
+  }
+  return scope.innerText || scope.textContent || '';
+}
+
+function clampLimitPercent(raw) {
+  const num = parseFloat(raw);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
+function extractTextLimitFields(txt, state) {
+  if (!txt) return;
+  if (state.usedPercent === null) {
+    const mUsed = txt.match(/(\d+(?:\.\d+)?)\s*%\s*(?:使用済み|使用|used|consumed)/i);
+    if (mUsed) {
+      const p = clampLimitPercent(mUsed[1]);
+      if (p !== null) {
+        state.usedPercent = p;
+        if (state.remainingPercent === null) {
+          state.remainingPercent = Math.max(0, 100 - p);
+        }
+      }
+    }
+  }
+  if (state.remainingPercent === null) {
+    const mRem1 = txt.match(/(?:残り|残|remaining|left)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%/i);
+    const mRem2 = txt.match(/(\d+(?:\.\d+)?)\s*%\s*(?:残り|残|remaining|left)/i);
+    const matchedRem = mRem1 ? mRem1[1] : (mRem2 ? mRem2[1] : null);
+    if (matchedRem !== null) {
+      const p = clampLimitPercent(matchedRem);
+      if (p !== null) {
+        state.remainingPercent = p;
+        if (state.usedPercent === null) {
+          state.usedPercent = Math.max(0, 100 - p);
+        }
+      }
+    }
+  }
+  if (!state.resetText) {
+    const mReset = txt.match(
+      /(\d+週間の上限は[^\n。]*リセットされます|\d+月\d+日にリセットされます|リセット\s*[:：]\s*[^\n。]+)/
+    );
+    if (mReset) {
+      state.resetText = mReset[1].trim();
+    }
+  }
+}
+
+function scanDomForLimit() {
+  const scopes = getUsageLimitScopes();
+  if (scopes.length === 0) return null;
+
+  let partialResult = null;
+
+  for (const scope of scopes) {
+    const state = {
+      planName: '',
+      usedPercent: null,
+      remainingPercent: null,
+      resetText: ''
+    };
+
+    const planCandidates = Array.from(
+      scope.querySelectorAll('span.text-body.text-text-primary, [class*="plan" i]')
+    );
+    for (const planEl of planCandidates) {
+      if (isInsideChatContent(planEl)) continue;
+      const t = (planEl.textContent || '').trim();
+      if (t.includes('プラン') || t.includes('Plan') || t.includes('Free') || t.includes('無料') || t.includes('Pro')) {
+        state.planName = t;
+        break;
+      }
+    }
+
+    // 明示テキスト（「1%使用済み」「残り 72%」等）を設定ダイアログ内から最優先で抽出 (Issue #71)
+    const scopeText = extractScopeLimitText(scope);
+    extractTextLimitFields(scopeText, state);
+
+    // 補助: 個別テキストノード走査（TreeWalker）
+    if (state.usedPercent === null || state.remainingPercent === null || !state.resetText) {
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (isInsideChatContent(node.parentElement)) continue;
+        const txt = (node.textContent || '').trim();
+        if (!txt) continue;
+        extractTextLimitFields(txt, state);
+      }
+    }
+
+    // フォールバック: 明示テキストが取得できない場合のみプログレスバー要素の属性・幅を参照
+    if (state.usedPercent === null && state.remainingPercent === null) {
+      const progressBars = Array.from(scope.querySelectorAll('[role="progressbar"], [class*="progress" i]'));
+      for (const bar of progressBars) {
+        if (isInsideChatContent(bar) || !isElementVisible(bar)) continue;
+        let p = null;
+        const valNow = bar.getAttribute('aria-valuenow');
+        if (valNow !== null && valNow.trim() !== '') {
+          p = clampLimitPercent(valNow);
+        } else {
+          const wMatch = (bar.getAttribute('style') || '').match(/width\s*:\s*(\d+(?:\.\d+)?)\s*%/i);
+          if (wMatch) {
+            p = clampLimitPercent(wMatch[1]);
+          }
+        }
+
+        if (p !== null) {
+          const container =
+            (bar.parentElement &&
+              bar.parentElement.closest(
+                '[role="dialog"], [aria-modal="true"], section, [class*="usage" i], [class*="limit" i], [class*="plan" i]'
+              )) ||
+            bar.parentElement ||
+            scope;
+          const parentTxt = (container?.innerText || container?.textContent || '').toLowerCase();
+          if (parentTxt.includes('使用済み') || parentTxt.includes('used') || parentTxt.includes('consumed')) {
+            state.usedPercent = p;
+            state.remainingPercent = Math.max(0, 100 - p);
+          } else if (parentTxt.includes('残り') || parentTxt.includes('left') || parentTxt.includes('remaining')) {
+            state.remainingPercent = p;
+            state.usedPercent = Math.max(0, 100 - p);
+          } else {
+            state.usedPercent = p;
+            state.remainingPercent = Math.max(0, 100 - p);
+          }
+          break;
+        }
+      }
+    }
+
+    if (state.remainingPercent !== null || state.usedPercent !== null) {
+      return {
+        plan_name: state.planName || '無料プラン',
+        used_percent: state.usedPercent,
+        remaining_percent: state.remainingPercent,
+        reset_text: state.resetText || ''
+      };
+    }
+
+    if (!partialResult && (state.planName || state.resetText)) {
+      partialResult = {
+        plan_name: state.planName || '無料プラン',
+        used_percent: null,
+        remaining_percent: null,
+        reset_text: state.resetText || ''
+      };
+    }
+  }
+
+  return partialResult;
+}
+
+function findGeneralTab() {
+  // 1. 明示的なタブ・メニュー・ボタン要素でテキストが「一般」または「General」に一致するものを最優先
+  const interactiveCandidates = Array.from(
+    document.querySelectorAll('[role="tab"], [role="menuitem"], button, a, [role="button"]')
+  );
+  const exactInteractive = interactiveCandidates.find(t => {
+    const txt = (t.textContent || '').trim();
+    return txt === '一般' || /^general$/i.test(txt);
+  });
+  if (exactInteractive) return exactInteractive;
+
+  // 2. 子要素を持たないリーフ要素（親コンテナの誤クリック防止）でテキストが「一般」または「General」に一致するもの
+  const leafCandidates = Array.from(
+    document.querySelectorAll('button, a, [role="tab"], [role="menuitem"], [role="button"], div, span')
+  );
+  const exactLeaf = leafCandidates.find(t => {
+    if (t.children.length > 0) return false;
+    const txt = (t.textContent || '').trim();
+    return txt === '一般' || /^general$/i.test(txt) || (txt.length <= 10 && txt.includes('一般'));
+  });
+  return exactLeaf || null;
+}
+
+/**
+ * 1段目の「設定」ボタンクリック後に開くポップオーバーメニュー内の「設定」項目を検出する (Issue #63, #67)
+ * ショートカット表記（例: "設定Ctrl+," / "SettingsCtrl+,"）や role="dialog" 以外のポップオーバーにも対応する。
+ */
+function findSettingsSubmenuItem(excludeEl) {
+  const isMatch = (el) => {
+    if (!el || el === excludeEl) return false;
+    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!txt) return false;
+    return /^(?:設定|settings)(?:\s*(?:ctrl|cmd|command|alt|shift|meta|⌘|⌥|⌃|⇧)[^\n]{0,12})?$/i.test(txt);
+  };
+
+  const scopes = Array.from(
+    document.querySelectorAll('[role="dialog"], [role="menu"], [data-radix-popper-content-wrapper]')
+  );
+  for (const scope of scopes) {
+    const candidates = Array.from(
+      scope.querySelectorAll('[role="menuitem"], button, a, [role="button"]')
+    );
+    const found = candidates.find(isMatch);
+    if (found) return found;
+  }
+
+  // フォールバック: ポップオーバーに role="dialog"/"menu" が無い場合も全メニュー項目・ボタンから検出
+  const fallbackCandidates = Array.from(
+    document.querySelectorAll('[role="menuitem"], button, a, [role="button"]')
+  );
+  return fallbackCandidates.find(isMatch) || null;
+}
+
+// パッシブ監視: ユーザーまたはスクリプトが「設定 ＞ 一般」を開いた際に自動的に利用枠をキャッシュ (Issue #49)
+if (!window.__GEMINI_PASSIVE_WATCHER__) {
+  window.__GEMINI_PASSIVE_WATCHER__ = setInterval(() => {
+    try {
+      const detected = scanDomForLimit();
+      if (detected && (detected.used_percent !== null || detected.remaining_percent !== null)) {
+        window.__GEMINI_CACHED_LIMIT__ = detected;
+      }
+    } catch (_) {}
+  }, 1000);
+}
+
+window.__GEMINI_BRIDGE__ = {
+  /**
+   * アバター名称の抽出 (例: "ラッキー")
+   */
+  extractAvatarName() {
+    try {
+      // 1. <video> の祖先コンテナから「リンク済み」の直前行を探す
+      const { el: video } = queryFirst(SELECTORS.avatarVideo);
+      let curr = video ? video.parentElement : null;
+      for (let depth = 0; depth < 6 && curr; depth++) {
+        const lines = (curr.innerText || '')
+          .split(/\n+/)
+          .map(s => s.trim())
+          .filter(s => s.length > 0 && s.length <= 24);
+        const linkIdx = lines.findIndex(l => l.includes('リンク済み'));
+        if (linkIdx > 0) {
+          const candidate = lines[linkIdx - 1];
+          if (candidate && !candidate.includes('招待') && !candidate.includes('チャット')) {
+            window.__GEMINI_CACHED_AVATAR_NAME__ = candidate;
+            return candidate;
+          }
+        }
+        curr = curr.parentElement;
+      }
+
+      // 2. ページ内の「リンク済み」要素の親から探す
+      const allEls = Array.from(document.querySelectorAll('span, div, p'));
+      const linkEl = allEls.find(e => e.children.length === 0 && (e.textContent || '').trim() === 'リンク済み');
+      if (linkEl) {
+        let p = linkEl.parentElement;
+        for (let d = 0; d < 4 && p; d++) {
+          const lines = (p.innerText || '')
+            .split(/\n+/)
+            .map(s => s.trim())
+            .filter(s => s.length > 0 && s.length <= 24);
+          const idx = lines.findIndex(l => l.includes('リンク済み'));
+          if (idx > 0) {
+            window.__GEMINI_CACHED_AVATAR_NAME__ = lines[idx - 1];
+            return lines[idx - 1];
+          }
+          p = p.parentElement;
+        }
+      }
+    } catch (_) {}
+    return window.__GEMINI_CACHED_AVATAR_NAME__ || null;
+  },
+
+  /**
+   * アバター状態（State）のリアルタイム判定 (Issue #10)
+   * Muse本体のアバターコンポーネントのステータスおよび再生中の動画Blobサイズから直接一致させる
+   */
+  async getAvatarState() {
+    try {
+      window.__GEMINI_BLOB_STATE_MAP__ = window.__GEMINI_BLOB_STATE_MAP__ || {};
+
+      const v =
+        document.querySelector('video[data-hatch-media-owner="avatar-layer"][data-hatch-avatar-slot="current"]') ||
+        document.querySelector('video[data-hatch-media-owner="avatar-layer"]') ||
+        queryFirst(SELECTORS.avatarVideo).el;
+
+      // 1. React Fiber / Props に明示的なステータス値がある場合は最優先で取得
+      const validStates = new Set([
+        'idle',
+        'connecting',
+        'waking',
+        'working',
+        'waiting_for_subagent',
+        'making_something',
+        'milestone_level_up'
+      ]);
+
+      const normalizeState = (raw) => {
+        if (!raw || typeof raw !== 'string') return null;
+        const s = raw.trim().toLowerCase();
+        if (!validStates.has(s)) return null;
+        if (s === 'connecting') return 'idle';
+        if (s === 'waiting_for_subagent') return 'working';
+        return s;
+      };
+
+      let fiberState = null;
+      let curr = v;
+      for (let depth = 0; depth < 8 && curr && !fiberState; depth++) {
+        const keys = Object.keys(curr);
+        for (const k of keys) {
+          if (k.startsWith('__reactProps$') || k.startsWith('__reactFiber$')) {
+            const obj = curr[k];
+            const props = obj?.memoizedProps || obj?.pendingProps || obj;
+            if (props && typeof props === 'object') {
+              for (const pk of ['state', 'status', 'avatarState', 'avatarStatus', 'mode', 'phase', 'animation']) {
+                const mapped = normalizeState(props[pk]);
+                if (mapped) {
+                  fiberState = mapped;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        curr = curr.parentElement;
+      }
+
+      // 2. アバター下のステータステキスト（「🛠️ は動作中です」「リンク済み」など）の取得 (Issue #35, #77)
+      let statusText = '';
+      let statusEl = null;
+
+      // チャット本文・入力欄・サイドバー履歴リンク／リストから誤ってテキストを拾わないよう除外ガード (Issue #42, #77)
+      const isExcludedStatusNode = (el) => {
+        if (!el) return false;
+        return !!el.closest(
+          'main, [class*="chat" i], [class*="prose" i], [class*="group/msg" i], [role="log"], textarea, ' +
+          'a, nav, [role="navigation"], [role="listitem"], [role="menu"], [role="listbox"], ul, ol'
+        );
+      };
+
+      // 実ブラウザ環境ではアバター動画 <video> の直下近傍に描画されている要素のみを許可 (Issue #77)
+      const isGeometricallyNearAvatar = (el, videoEl) => {
+        if (!el || !videoEl || typeof el.getBoundingClientRect !== 'function' || typeof videoEl.getBoundingClientRect !== 'function') {
+          return true;
+        }
+        const vRect = videoEl.getBoundingClientRect();
+        const eRect = el.getBoundingClientRect();
+        if (!vRect || !eRect || vRect.width <= 0 || vRect.height <= 0 || eRect.width <= 0 || eRect.height <= 0) {
+          return true; // jsdom 等でレイアウト矩形が 0 の場合は DOM 構造ガードに委ねる
+        }
+        const nearVertical = eRect.top >= (vRect.top - 40) && eRect.top <= (vRect.bottom + 100);
+        const nearHorizontal = eRect.right >= (vRect.left - 80) && eRect.left <= (vRect.right + 80);
+        return nearVertical && nearHorizontal;
+      };
+
+      // スレッドタイトルに頻出する名詞単体（作成/確認/調査等）での誤爆を防ぎ、明確な状態表現に限定 (Issue #77)
+      const STATUS_TEXT_REGEX = /動作中|リンク済み|考え中|思考中|作業中|実行中|作成中|生成中|構築中|描画中|検索中|調査中|確認中|返信中|オンライン|待機中|オフライン|準備完了|接続中|接続済み|working|thinking|making|generating|searching|ready|idle|online|connected/i;
+
+      // 優先探索: アバター動画 v の直近コンテナ内から探索（aside 全体への拡大は廃止）(Issue #77)
+      try {
+        const rootContainer = v
+          ? (v.closest('[class*="avatar" i], [class*="dock" i], [class*="header" i]') || v.parentElement)
+          : document.body;
+        const candidates = Array.from(rootContainer.querySelectorAll('span, div, p')).filter(e => {
+          if (e.children.length > 0) return false;
+          if (isExcludedStatusNode(e)) return false;
+          if (v && !isGeometricallyNearAvatar(e, v)) return false;
+          const t = (e.textContent || '').trim();
+          if (t.length === 0 || t.length > 20) return false;
+          return STATUS_TEXT_REGEX.test(t);
+        });
+        if (candidates.length > 0) {
+          statusEl = candidates[0];
+          statusText = (statusEl.textContent || '').trim();
+        }
+      } catch (_) {}
+
+      // statusEl 自身の React Fiber / Props も探索
+      if (statusEl && !fiberState) {
+        let sc = statusEl;
+        for (let depth = 0; depth < 6 && sc && !fiberState; depth++) {
+          const keys = Object.keys(sc);
+          for (const k of keys) {
+            if (k.startsWith('__reactProps$') || k.startsWith('__reactFiber$')) {
+              const obj = sc[k];
+              const props = obj?.memoizedProps || obj?.pendingProps || obj;
+              if (props && typeof props === 'object') {
+                for (const pk of ['state', 'status', 'avatarState', 'avatarStatus', 'mode', 'phase', 'animation']) {
+                  const mapped = normalizeState(props[pk]);
+                  if (mapped) {
+                    fiberState = mapped;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          sc = sc.parentElement;
+        }
+      }
+
+      // 親要素フォールバック（チャット領域・履歴リストを含む祖先へ到達したら即打ち切り、誤抽出を防止）
+      if (!statusText && v) {
+        let p = v.parentElement;
+        for (let d = 0; d < 4 && p; d++) {
+          if (
+            isExcludedStatusNode(p) ||
+            p.querySelector(
+              'main, [class*="chat" i], [class*="prose" i], [class*="group/msg" i], [role="log"], textarea, ' +
+              'nav, [role="navigation"], [role="listitem"], ul, ol, a[href]'
+            )
+          ) {
+            break;
+          }
+          const lines = (p.innerText || '')
+            .split(/\n+/)
+            .map(s => s.trim())
+            .filter(s => s.length > 0 && s.length <= 24 && STATUS_TEXT_REGEX.test(s));
+          if (lines.length > 0) {
+            statusText = lines[lines.length - 1];
+            break;
+          }
+          p = p.parentElement;
+        }
+      }
+
+      if (fiberState) {
+        return { state: fiberState, statusText, source: 'fiber' };
+      }
+
+      // 3. ステータステキストが明確に「リンク済み」等の待機状態であれば idle、稼働中テキストであれば対応状態を判定
+      const mapStatusTextToState = (txt) => {
+        if (!txt) return null;
+        const t = txt.trim();
+        const lower = t.toLowerCase();
+        if (validStates.has(lower)) {
+          return normalizeState(lower);
+        }
+        if (t === 'リンク済み' || t === 'オンライン' || t === '待機中' || /接続|linked|online|idle|ready|connected/i.test(t)) {
+          return 'idle';
+        }
+        if (/起動|目覚め|waking/i.test(t)) {
+          return 'waking';
+        }
+        if (/歓喜|レベルアップ|達成|milestone|level.?up/i.test(t)) {
+          return 'milestone_level_up';
+        }
+        if (/作成|生成|構築|描画|コード|ファイル|making|creating|building|generating/i.test(t)) {
+          return 'making_something';
+        }
+        if (/作業|考え|思考|返信|検索|調査|確認|サブエージェント|待機|実行|working|thinking|searching|waiting|running/i.test(t)) {
+          return 'working';
+        }
+        // 「リンク済み」以外のステータステキストが表示されている場合は作業中とみなす
+        return 'working';
+      };
+
+      const textMappedState = mapStatusTextToState(statusText);
+
+      // 4. 再生中の <video src="blob:..."> のバイトサイズから 5 種類の MP4 を 100% 特定
+      //    - waking.mp4:             262,753 bytes
+      //    - working.mp4:            369,723 bytes
+      //    - making_something.mp4:   406,030 bytes
+      //    - idle.mp4:               564,061 bytes
+      //    - milestone_level_up.mp4: 595,491 bytes
+      const currentBlob = v ? (v.currentSrc || v.src || '') : '';
+      if (currentBlob && currentBlob.startsWith('blob:')) {
+        if (!window.__GEMINI_BLOB_STATE_MAP__[currentBlob]) {
+          try {
+            const resp = await fetch(currentBlob);
+            if (resp.ok) {
+              const blob = await resp.blob();
+              const size = blob.size;
+              let detected = 'idle';
+              if (size > 0 && size < 310000) {
+                detected = 'waking';
+              } else if (size >= 310000 && size < 390000) {
+                detected = 'working';
+              } else if (size >= 390000 && size < 480000) {
+                detected = 'making_something';
+              } else if (size >= 480000 && size < 580000) {
+                detected = 'idle';
+              } else if (size >= 580000) {
+                detected = 'milestone_level_up';
+              }
+              window.__GEMINI_BLOB_STATE_MAP__[currentBlob] = { state: detected, size };
+            }
+          } catch (_) {}
+        }
+
+        const cached = window.__GEMINI_BLOB_STATE_MAP__[currentBlob];
+        if (cached && cached.state) {
+          // 動画Blobが idle でも、アバター直下の正規ステータス要素(statusEl)が明確に稼働中を示している場合のみ優先 (Issue #77)
+          if (cached.state === 'idle' && statusEl && textMappedState && textMappedState !== 'idle') {
+            return {
+              state: textMappedState,
+              blobSize: cached.size,
+              statusText,
+              source: 'xpath_status_override'
+            };
+          }
+          return {
+            state: cached.state,
+            blobSize: cached.size,
+            statusText,
+            source: 'blob_size'
+          };
+        }
+      }
+
+      if (textMappedState) {
+        return { state: textMappedState, statusText, source: 'xpath_status' };
+      }
+
+      return { state: 'idle', statusText, source: 'default' };
+    } catch (_) {
+      return { state: 'idle', source: 'error' };
+    }
+  },
+
+  /**
+   * §17.3 起動時・定期ヘルスチェック (R1 / R2 / R3 / R5 のセレクタ生存確認 + アバター名取得 + アバター状態)
+   */
+  async checkHealth() {
+    const vFound = queryFirst(SELECTORS.avatarVideo);
+    const mFound = queryAllFirst(SELECTORS.messageItems);
+    const iFound = queryFirst(SELECTORS.chatInput);
+    const sFound = queryFirst(SELECTORS.settingsButton);
+    const avatarName = this.extractAvatarName();
+    const avatarStateInfo = await this.getAvatarState();
+
+    return {
+      avatar_name: avatarName,
+      avatar_state: avatarStateInfo.state,
+      avatar_src: vFound.el ? (vFound.el.currentSrc || vFound.el.src || '') : '',
+      r1_avatar: {
+        ok: !!(vFound.el && (vFound.el.currentSrc || vFound.el.src)),
+        selector: vFound.selector || 'none'
+      },
+      r2_messages: {
+        ok: mFound.list.length > 0 || !!iFound.el,
+        count: mFound.list.length,
+        selector: mFound.selector || 'none'
+      },
+      r3_input: {
+        ok: !!iFound.el,
+        selector: iFound.selector || 'none'
+      },
+      r5_limit: {
+        ok: !!sFound.el || !!window.__GEMINI_CACHED_LIMIT__,
+        cached: !!window.__GEMINI_CACHED_LIMIT__,
+        selector: sFound.selector || 'none'
+      }
+    };
+  },
+
+  /**
+   * 1. アバター動画 (R1) の Base64 Data URL 取得
+   */
+  async getAvatarVideoBase64() {
+    const { el: video } = queryFirst(SELECTORS.avatarVideo);
+    if (!video) {
+      throw new Error("UNSUPPORTED_DOM: アバター動画要素が見つかりません");
+    }
+    const src = video.currentSrc || video.src;
+    if (!src) {
+      throw new Error("UNSUPPORTED_DOM: アバター動画の src が空です");
+    }
+
+    const response = await fetch(src);
+    if (!response.ok) {
+      throw new Error(`Failed to fetch video blob: ${response.status}`);
+    }
+    const blob = await response.blob();
+
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === 'string') {
+          resolve(reader.result);
+        } else {
+          reject(new Error("Failed to convert video blob to Data URL"));
+        }
+      };
+      reader.onerror = () => reject(reader.error || new Error("FileReader error"));
+      reader.readAsDataURL(blob);
+    });
+  },
+
+  /**
+   * 2. メインチャットのメッセージ一覧読み取り (R2)
+   */
+  collectAllMessages() {
+    const { list: messageEls } = queryAllFirst(SELECTORS.messageItems);
+    const { el: inputEl } = queryFirst(SELECTORS.chatInput);
+
+    // メッセージも入力欄も見つからない場合は未ログインまたは未対応画面構造
+    if (messageEls.length === 0 && !inputEl) {
+      throw new Error("UNSUPPORTED_OR_UNAUTH: メインチャットの画面構造が見つかりません");
+    }
+
+    // 選択肢（クイックリプライ / サジェスチョンボタン）抽出用 (Issue #32)
+    const systemKeywords = [
+      'コピー', 'オプション', '再生成', '評価', '編集', '共有', '削除', 'フィードバック',
+      '詳細', '閉じる', 'メニュー', 'いいね', '低評価', 'good', 'bad', 'copy', 'option',
+      'edit', 'share', 'delete', 'retry', 'regenerate', 'feedback', 'menu', 'close'
+    ];
+
+    const extractOptions = (el) => {
+      if (!el) return [];
+      const btnEls = Array.from(el.querySelectorAll('button, [role="button"], [class*="suggestion" i], [class*="chip" i], [class*="choice" i]'));
+      const opts = [];
+
+      for (const b of btnEls) {
+        if (b.parentElement && b.parentElement.closest('button, [role="button"]')) continue;
+
+        const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+        const title = (b.getAttribute('title') || '').toLowerCase();
+        const srEl = b.querySelector('.sr-only');
+        const sr = srEl ? (srEl.textContent || '').toLowerCase() : '';
+
+        const isSystem = systemKeywords.some(kw => aria.includes(kw) || title.includes(kw) || sr.includes(kw));
+        if (isSystem) continue;
+
+        const clone = b.cloneNode(true);
+        clone.querySelectorAll('svg, i, .sr-only, [class*="icon" i]').forEach(node => node.remove());
+        const label = (clone.textContent || '').replace(/^[\s\uFEFF\xA0\u3000]+|[\s\uFEFF\xA0\u3000]+$/g, '').trim();
+
+        if (label.length >= 1 && label.length <= 120) {
+          if (systemKeywords.some(kw => label.toLowerCase() === kw)) continue;
+          if (!opts.includes(label)) {
+            opts.push(label);
+          }
+        }
+      }
+      return opts;
+    };
+
+    const messages = [];
+
+    for (const el of messageEls) {
+      const srEl = el.querySelector('.sr-only');
+      const srText = srEl ? (srEl.textContent || '').trim() : '';
+      const hasProse = !!el.querySelector('.prose');
+      const rawElText = (el.innerText || '').trim();
+      const isUser = srText.startsWith('自分:') || (!hasProse && rawElText.startsWith('自分:'));
+      const role = isUser ? 'user' : 'assistant';
+
+      const { el: bubbleEl } = queryFirst(SELECTORS.messageBubble, el);
+      let rawText = bubbleEl ? (bubbleEl.innerText || '') : rawElText;
+      if (!isUser) {
+        const mascotCodeEl = (bubbleEl || el).querySelector('code[class*="mascot-quotes" i], pre[class*="mascot-quotes" i], [data-language="mascot-quotes" i]');
+        if (mascotCodeEl && !rawText.includes('mascot-quotes')) {
+          const fence = '\x60\x60\x60';
+          rawText = fence + 'mascot-quotes\n' + (mascotCodeEl.innerText || mascotCodeEl.textContent || '') + '\n' + fence;
+        }
+      }
+
+      let text = rawText
+        .replace(/^(自分:|アシスタントメッセージ:)\s*/i, '')
+        .replace(/^[\s\uFEFF\xA0\u3000]+/g, '')
+        .replace(/[\s\uFEFF\xA0\u3000]+$/g, '')
+        .replace(/^[ \t\u3000]+/gm, '')
+        .trim();
+
+      // アシスタント返答内の選択肢の抽出 (Issue #32)
+      let options = [];
+      if (!isUser) {
+        options = extractOptions(el);
+        // 本文末尾にボタンのテキストが混入している場合はクリーンアップ
+        for (const opt of [...options].reverse()) {
+          if (text.endsWith(opt)) {
+            text = text.slice(0, -opt.length).trim();
+          }
+        }
+      }
+
+      if (text.length > 0) {
+        const msgObj = { role, text };
+        if (options.length > 0) {
+          msgObj.options = options;
+        }
+        messages.push(msgObj);
+      }
+    }
+
+    return messages;
+  },
+
+  async getMessages(limit = 5) {
+    const messages = this.collectAllMessages();
+    const parsedLimit = Number(limit) || 5;
+    return messages.slice(-parsedLimit);
+  },
+
+  async getMessagesMeta(limit = 5, includeMessages = false) {
+    const allMessages = this.collectAllMessages();
+    const parsedLimit = Number(limit) || 5;
+
+    let assistantCount = 0;
+    let userCount = 0;
+    let lastUserIndex = -1;
+    let lastAssistantIndex = -1;
+    let latestAssistant = null;
+
+    for (let i = 0; i < allMessages.length; i++) {
+      const m = allMessages[i];
+      if (m.role === 'user') {
+        userCount += 1;
+        lastUserIndex = i;
+      } else if (m.role === 'assistant') {
+        assistantCount += 1;
+        lastAssistantIndex = i;
+        latestAssistant = m;
+      }
+    }
+
+    return {
+      total_count: allMessages.length,
+      assistant_count: assistantCount,
+      user_count: userCount,
+      last_user_index: lastUserIndex,
+      last_assistant_index: lastAssistantIndex,
+      latest_assistant: latestAssistant,
+      messages: includeMessages ? allMessages.slice(-parsedLimit) : []
+    };
+  },
+
+  /**
+   * 2.1 最新メッセージおよび動画・リンク詳細の調査 (Issue #10)
+   */
+  async inspectLatestMessage() {
+    const { list: messageEls } = queryAllFirst(SELECTORS.messageItems);
+    if (messageEls.length === 0) {
+      return { error: "No messages found" };
+    }
+
+    // 全メッセージから動画や素材関連の要素も横断探索
+    const targetMsg = messageEls[messageEls.length - 1];
+    
+    // 素材関連のキーワードを含むメッセージがあればそれも特定
+    const materialMsg = messageEls.slice().reverse().find(m => {
+      const t = m.innerText || '';
+      return t.includes('素材') || t.includes('7パターン') || t.includes('MP4') || t.includes('idle');
+    }) || targetMsg;
+
+    function extractMedia(el) {
+      if (!el) return {};
+      const links = Array.from(el.querySelectorAll('a')).map(a => ({
+        href: a.href,
+        text: (a.textContent || '').trim(),
+        download: a.getAttribute('download') || '',
+        title: a.title || ''
+      }));
+
+      const videos = Array.from(el.querySelectorAll('video')).map(v => ({
+        src: v.src || '',
+        currentSrc: v.currentSrc || '',
+        poster: v.poster || ''
+      }));
+
+      const images = Array.from(el.querySelectorAll('img')).map(img => ({
+        src: img.src || '',
+        alt: img.alt || ''
+      }));
+
+      const buttons = Array.from(el.querySelectorAll('button')).map(b => ({
+        ariaLabel: b.getAttribute('aria-label') || '',
+        text: (b.textContent || '').trim(),
+        title: b.title || '',
+        className: b.className || ''
+      }));
+
+      // カード・コンテナ要素
+      const cards = Array.from(el.querySelectorAll('[class*="card"], [class*="media"], [class*="asset"], [data-testid]')).map(c => ({
+        tag: c.tagName,
+        className: c.className || '',
+        dataTestId: c.getAttribute('data-testid') || '',
+        text: (c.textContent || '').slice(0, 50)
+      }));
+
+      return { links, videos, images, buttons, cards };
+    }
+
+    const latestMedia = extractMedia(targetMsg);
+    const materialMedia = extractMedia(materialMsg);
+
+    // アバター要素およびその親コンテナの属性詳細
+    const v = document.querySelector('video[data-hatch-media-owner="avatar-layer"]') || document.querySelector('video');
+    const avatarDomInfo = v ? {
+      src: v.src,
+      currentSrc: v.currentSrc,
+      attrs: Array.from(v.attributes).map(a => `${a.name}="${a.value}"`),
+      parentAttrs: v.parentElement ? Array.from(v.parentElement.attributes).map(a => `${a.name}="${a.value}"`) : [],
+      gpAttrs: v.parentElement?.parentElement ? Array.from(v.parentElement.parentElement.attributes).map(a => `${a.name}="${a.value}"`) : []
+    } : null;
+
+    // 画面内のボタン一覧（送信ボタンや停止ボタンの特定用）
+    const allButtons = Array.from(document.querySelectorAll('button')).map(b => ({
+      ariaLabel: b.getAttribute('aria-label') || '',
+      type: b.type || '',
+      text: (b.textContent || '').trim().slice(0, 30),
+      disabled: b.disabled,
+      cls: (b.className || '').slice(0, 40)
+    })).filter(b => b.ariaLabel || b.text || b.cls.includes('send') || b.cls.includes('submit'));
+
+    const recent = messageEls.slice(-5).map(m => {
+      const sr = m.querySelector('.sr-only');
+      const role = sr && (sr.textContent || '').includes('自分') ? 'user' : 'assistant';
+      return {
+        role,
+        text: (m.innerText || '').trim()
+      };
+    });
+
+    return {
+      avatarDomInfo,
+      allButtons,
+      latest: {
+        text: (targetMsg.innerText || '').trim(),
+        media: latestMedia
+      },
+      materialMessage: {
+        text: (materialMsg.innerText || '').trim(),
+        media: materialMedia
+      },
+      recent
+    };
+  },
+
+  /**
+   * 3. メインチャットへのメッセージ入力・送信 (R3) + 失敗検知 (§4)
+   */
+  async sendMessage(text) {
+    if (!text || typeof text !== 'string') {
+      throw new Error("Message text is empty");
+    }
+
+    const { el: ta } = queryFirst(SELECTORS.chatInput);
+    if (!ta) {
+      throw new Error("UNSUPPORTED_DOM: 未対応の画面構造です（入力欄が見つかりません）");
+    }
+
+    const beforeCount = queryAllFirst(SELECTORS.messageItems).list.length;
+
+    // 補助的ウェイクアップ（OS ウィンドウフォーカスは奪わない範囲の DOM 操作）(Issue #92)
+    try {
+      window.dispatchEvent(new Event('online'));
+    } catch (_) {}
+    try {
+      if (typeof ta.focus === 'function') {
+        ta.focus({ preventScroll: true });
+      }
+    } catch (_) {}
+
+    const valueSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    if (valueSetter) {
+      valueSetter.call(ta, text);
+    } else {
+      ta.value = text;
+    }
+
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta.dispatchEvent(new Event('change', { bubbles: true }));
+
+    await new Promise(r => setTimeout(r, 180));
+
+    const isStopButton = (btn) => {
+      if (!btn) return false;
+      const label = (btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.textContent || '').toLowerCase();
+      const cls = (btn.className || '').toLowerCase();
+      return label.includes('stop') || label.includes('停止') || label.includes('キャンセル') || label.includes('interrupt') || cls.includes('stop');
+    };
+
+    const { el: sendBtn } = queryFirst(SELECTORS.sendButton);
+    if (sendBtn && !isStopButton(sendBtn)) {
+      sendBtn.click();
+    } else {
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+    }
+
+    // §4 失敗検知: 送信後に入力欄がクリアされたか、メッセージ数が増えたかを確認
+    for (let i = 0; i < 10; i++) {
+      await new Promise(r => setTimeout(r, 150));
+      const afterCount = queryAllFirst(SELECTORS.messageItems).list.length;
+      const currentVal = (ta.value || '').trim();
+      if (afterCount > beforeCount || currentVal === '') {
+        return { success: true, verified: true, textSent: text };
+      }
+    }
+
+    throw new Error("SEND_VERIFY_FAILED: 送信後にメッセージの反映を確認できませんでした");
+  },
+
+  /**
+   * 4. ウィンドウリミット（利用枠）の取得 (R5, §16 ガードレール対応, Issue #49 ポーリング待機強化)
+   * @param {boolean} passiveOnly true の場合は画面遷移（設定クリック）を一切行わない（ガードレール①）
+   * @param {object} options ポーリング間隔・最大待機時間のオプション（テスト・調整用）
+   */
+  scanDomForLimit,
+
+  async fetchUsageLimit(passiveOnly = false, options = {}) {
+    const isSessionVisible = () => {
+      if (window.__GEMINI_SESSION_VISIBLE__ === true) return true;
+      if (options?.respectDocumentFocus && typeof document.hasFocus === 'function' && document.hasFocus()) {
+        return true;
+      }
+      return false;
+    };
+
+    const isDialogOpen = () => {
+      return hasOpenDialog();
+    };
+
+    const setTrace = (trace) => {
+      window.__GEMINI_LAST_LIMIT_TRACE__ = trace;
+    };
+
+    // 1. まず現在の画面でスキャン
+    const immediate = scanDomForLimit();
+    if (immediate && (immediate.remaining_percent !== null || immediate.used_percent !== null)) {
+      window.__GEMINI_CACHED_LIMIT__ = immediate;
+      setTrace(`immediate_hit(used=${immediate.used_percent},rem=${immediate.remaining_percent})`);
+      return immediate;
+    }
+
+    const fallbackResult = (reason = 'unknown') => {
+      const base = window.__GEMINI_CACHED_LIMIT__ || immediate || {
+        plan_name: '無料プラン',
+        used_percent: null,
+        remaining_percent: null,
+        reset_text: 'セッション画面の[設定>一般]で自動取得'
+      };
+      const cacheTag = window.__GEMINI_CACHED_LIMIT__ ? 'cached' : (immediate ? 'immediate_partial' : 'empty');
+      setTrace(`${reason}:${cacheTag}`);
+      return base;
+    };
+
+    const pollIntervalMs = Math.max(10, Number(options?.pollIntervalMs) || 100);
+    const maxTabWaitMs = Math.max(pollIntervalMs, Number(options?.maxTabWaitMs) || 1000);
+    const maxLimitWaitMs = Math.max(pollIntervalMs, Number(options?.maxLimitWaitMs) || 3000);
+    const closeWaitMs = Math.max(10, Number(options?.closeWaitMs) || 200);
+    const navWaitMs = Math.max(10, Number(options?.navWaitMs) || 250);
+
+    // ガードレール: 開始時点で既にダイアログが開いている場合はユーザーが操作中のため、絶対に閉じず値のみ読み取る (Issue #49)
+    if (isDialogOpen()) {
+      if (!passiveOnly) {
+        const passiveSteps = Math.ceil(maxTabWaitMs / pollIntervalMs);
+        for (let i = 0; i < passiveSteps; i++) {
+          await new Promise(r => setTimeout(r, pollIntervalMs));
+          const scanned = scanDomForLimit();
+          if (scanned && (scanned.used_percent !== null || scanned.remaining_percent !== null)) {
+            window.__GEMINI_CACHED_LIMIT__ = scanned;
+            setTrace('dialog_open_scanned');
+            return scanned;
+          }
+        }
+      }
+      const dlgEl = document.querySelector('[role="dialog"]');
+      const dlgSnap = dlgEl ? (dlgEl.innerText || dlgEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120) : 'no_role_dialog';
+      return fallbackResult(`dialog_open_fallback(snap=${dlgSnap})`);
+    }
+
+    // ガードレール①: session WebView が可視中、AIが回答生成中、または別リクエスト実行中の場合は自動遷移・Escape送信を抑止 (Issue #34, #49)
+    const stopBtn = findActiveStopButton();
+    const isGenerating = !!stopBtn;
+    if (passiveOnly || isGenerating || isSessionVisible() || window.__GEMINI_FETCHING_LIMIT__) {
+      const stopLabel = stopBtn ? (stopBtn.getAttribute('aria-label') || stopBtn.getAttribute('title') || '').slice(0, 32) : '';
+      return fallbackResult(`guard_skip(passive=${!!passiveOnly},gen=${isGenerating},vis=${isSessionVisible()},busy=${!!window.__GEMINI_FETCHING_LIMIT__}${stopLabel ? `,stop=${stopLabel}` : ''})`);
+    }
+
+    window.__GEMINI_FETCHING_LIMIT__ = true;
+    try {
+      // 2. 非表示時は「設定 ＞ 一般」を開いて確認し、ガードレール③に従いメインチャットへ明示的に戻す
+      const { el: settingsBtn, selector: settingsSel } = queryFirst(SELECTORS.settingsButton);
+      if (settingsBtn) {
+        const sBtnDesc = (settingsBtn.getAttribute('aria-label') || settingsBtn.getAttribute('title') || settingsBtn.textContent || '').trim().slice(0, 30);
+        triggerReactClick(settingsBtn);
+
+        // 設定クリック後、「一般」タブまたは利用枠の描画完了まで最大 maxTabWaitMs ポーリング待機 (Issue #49, #63)
+        // 2段階メニュー（「設定」ボタン → ポップオーバー内の「設定」項目 → 設定モーダル）にも対応
+        let afterClick = null;
+        let generalTab = null;
+        let clickedSubSettings = false;
+        const tabMaxSteps = Math.ceil(maxTabWaitMs / pollIntervalMs);
+        for (let i = 0; i < tabMaxSteps; i++) {
+          await new Promise(r => setTimeout(r, pollIntervalMs));
+          // ポーリング中にユーザーがセッション画面を表示した場合は即座に中断し、勝手に閉じない
+          if (isSessionVisible()) {
+            if (afterClick) {
+              setTrace('aborted_visible_tab_wait');
+              return afterClick;
+            }
+            return fallbackResult('aborted_visible_tab_wait');
+          }
+          afterClick = scanDomForLimit();
+          if (afterClick && (afterClick.used_percent !== null || afterClick.remaining_percent !== null)) {
+            break;
+          }
+          generalTab = findGeneralTab();
+          if (generalTab) {
+            triggerReactClick(generalTab);
+            break;
+          }
+          if (!clickedSubSettings) {
+            const subSettings = findSettingsSubmenuItem(settingsBtn);
+            if (subSettings) {
+              triggerReactClick(subSettings);
+              clickedSubSettings = true;
+            }
+          }
+        }
+
+        // まだ利用枠が取得できていない場合、非同期API通信・DOM描画完了まで最大 maxLimitWaitMs ポーリング待機 (Issue #49)
+        if (!afterClick || (afterClick.used_percent === null && afterClick.remaining_percent === null)) {
+          const limitMaxSteps = Math.ceil(maxLimitWaitMs / pollIntervalMs);
+          for (let i = 0; i < limitMaxSteps; i++) {
+            await new Promise(r => setTimeout(r, pollIntervalMs));
+            if (isSessionVisible()) {
+              if (afterClick) {
+                setTrace('aborted_visible_limit_wait');
+                return afterClick;
+              }
+              return fallbackResult('aborted_visible_limit_wait');
+            }
+            afterClick = scanDomForLimit();
+            if (afterClick && (afterClick.used_percent !== null || afterClick.remaining_percent !== null)) {
+              break;
+            }
+            if (!generalTab) {
+              generalTab = findGeneralTab();
+              if (generalTab) {
+                triggerReactClick(generalTab);
+              } else if (!clickedSubSettings) {
+                const subSettings = findSettingsSubmenuItem(settingsBtn);
+                if (subSettings) {
+                  triggerReactClick(subSettings);
+                  clickedSubSettings = true;
+                }
+              }
+            }
+          }
+        }
+
+        // クローズ処理直前にもセッション可視状態を再確認（ユーザーが開いた画面を絶対に閉じない）
+        if (isSessionVisible()) {
+          if (afterClick && (afterClick.used_percent !== null || afterClick.remaining_percent !== null)) {
+            window.__GEMINI_CACHED_LIMIT__ = afterClick;
+            setTrace('aborted_visible_before_close');
+            return afterClick;
+          }
+          return fallbackResult('aborted_visible_before_close');
+        }
+
+        // 失敗時の診断用スナップショット（モーダルを閉じる前に取得）
+        let failDiag = '';
+        if (!afterClick || (afterClick.used_percent === null && afterClick.remaining_percent === null)) {
+          const dlg = document.querySelector('[role="dialog"]');
+          const scope = dlg || document.querySelector('[role="menu"], [role="tablist"]') || document;
+          const items = Array.from(scope.querySelectorAll('[role="tab"], [role="menuitem"], button, a'))
+            .map(el => (el.textContent || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' '))
+            .filter(Boolean)
+            .slice(0, 12);
+          failDiag = `,sel=${settingsSel},btn=${sBtnDesc},dlg=${!!dlg},items=[${items.join('|')}]`.slice(0, 220);
+        }
+
+        // §16 ガードレール③: Escape 任せにせず、閉じるボタン＋Escape＋チャットナビゲーションで明示的にメインチャットへ戻す
+        const { el: closeBtn } = queryFirst(SELECTORS.modalCloseButton);
+        if (closeBtn) {
+          triggerReactClick(closeBtn);
+        }
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+        await new Promise(r => setTimeout(r, closeWaitMs));
+
+        // もしメインチャットの入力欄が見えていなければ、左ドックの「チャット」ボタンを明示的にクリック
+        if (!isSessionVisible()) {
+          const { el: inputAfter } = queryFirst(SELECTORS.chatInput);
+          if (!inputAfter) {
+            const { el: chatNav } = queryFirst(SELECTORS.chatNavButton);
+            if (chatNav) {
+              triggerReactClick(chatNav);
+              await new Promise(r => setTimeout(r, navWaitMs));
+            }
+          }
+        }
+
+        if (afterClick && (afterClick.used_percent !== null || afterClick.remaining_percent !== null)) {
+          window.__GEMINI_CACHED_LIMIT__ = afterClick;
+          setTrace(`modal_ok(general=${!!generalTab},used=${afterClick.used_percent},rem=${afterClick.remaining_percent})`);
+          return afterClick;
+        }
+        return fallbackResult(`modal_no_limit(general=${!!generalTab}${failDiag})`);
+      }
+
+      return fallbackResult('no_settings_btn');
+    } finally {
+      window.__GEMINI_FETCHING_LIMIT__ = false;
+    }
+  },
+
+  /**
+   * チャット画面の準備状態およびURL一致判定 (Issue #46)
+   */
+  async checkChatReady(expectedUrl) {
+    const getNormPath = (u) => {
+      try {
+        const parsed = new URL(u);
+        return (parsed.origin + parsed.pathname).replace(/\/+$/, '').toLowerCase();
+      } catch (_) {
+        return (u || '').trim().split('?')[0].split('#')[0].replace(/\/+$/, '').toLowerCase();
+      }
+    };
+    const currentNorm = getNormPath(window.location.href);
+    const { el: ta } = queryFirst(SELECTORS.chatInput);
+    const docReady = document.readyState === 'complete' || document.readyState === 'interactive';
+    const ready = docReady && !!ta && !ta.disabled;
+
+    let urlMatched = true;
+    if (expectedUrl) {
+      const expNorm = getNormPath(expectedUrl);
+      urlMatched = currentNorm === expNorm;
+    }
+
+    return {
+      ready,
+      urlMatched,
+      currentUrl: window.location.href
+    };
+  },
+
+  /**
+   * 自動リロード実行前の DOM 安全性チェック (Issue #52)
+   * - isGenerating: 回答生成中（停止ボタン表示中）か
+   * - hasDraft: セッション入力欄に未送信の下書きが残っているか
+   * - isDialogOpen: 設定等のモーダルが開いているか
+   */
+  inspectReloadSafety() {
+    const isGenerating = !!findActiveStopButton();
+    const { el: ta } = queryFirst(SELECTORS.chatInput);
+    let draftText = '';
+    if (ta) {
+      if ('value' in ta && typeof ta.value === 'string') {
+        draftText = ta.value;
+      } else {
+        draftText = ta.textContent || '';
+      }
+    }
+    const trimmedDraft = draftText.trim();
+    const isDialogOpen = hasOpenDialog();
+    const visibilityState = typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown';
+    const hasFocus = typeof document.hasFocus === 'function' ? !!document.hasFocus() : false;
+    return {
+      isGenerating,
+      hasDraft: trimmedDraft.length > 0,
+      draftLength: trimmedDraft.length,
+      isDialogOpen,
+      visibilityState,
+      hasFocus,
+      currentUrl: window.location.href
+    };
+  },
+
+  /**
+   * Title Bridge アクション実行ディスパッチャー
+   */
+  async executeAction(action, args, nonce) {
+    let payload;
+    try {
+      let result;
+      switch (action) {
+        case 'check_health':
+          result = await this.checkHealth();
+          break;
+        case 'get_avatar':
+          result = await this.getAvatarVideoBase64();
+          break;
+        case 'get_avatar_state':
+          result = await this.getAvatarState();
+          break;
+        case 'get_messages':
+          result = await this.getMessages(args?.limit);
+          break;
+        case 'get_messages_meta':
+          result = await this.getMessagesMeta(args?.limit, !!args?.includeMessages);
+          break;
+        case 'inspect_latest':
+          result = await this.inspectLatestMessage();
+          break;
+        case 'check_chat_ready':
+          result = await this.checkChatReady(args?.expectedUrl);
+          break;
+        case 'inspect_reload_safety':
+          result = this.inspectReloadSafety();
+          break;
+        case 'send_message':
+          result = await this.sendMessage(args?.text);
+          break;
+        case 'fetch_limit': {
+          const limitRes = await this.fetchUsageLimit(!!args?.passiveOnly, args?.options);
+          result = limitRes ? { ...limitRes, debug_trace: window.__GEMINI_LAST_LIMIT_TRACE__ || 'none' } : limitRes;
+          break;
+        }
+        default:
+          throw new Error(`Unknown action: ${action}`);
+      }
+      payload = { ok: true, data: result };
+    } catch (err) {
+      payload = {
+        ok: false,
+        error: (err && err.message) ? err.message : String(err),
+        stack: (err && err.stack) ? err.stack : null
+      };
+    }
+
+    const encoded = encodeURIComponent(JSON.stringify(payload));
+    const CHUNK_SIZE = 2800;
+
+    if (encoded.length <= CHUNK_SIZE) {
+      document.title = `__GEMINI_RES__:${nonce}:${encoded}`;
+    } else {
+      window.__GEMINI_STORE__[nonce] = encoded;
+      const total = Math.ceil(encoded.length / CHUNK_SIZE);
+      document.title = `__GEMINI_CHUNK_READY__:${nonce}:${total}`;
+    }
+  },
+
+  serveChunk(nonce, idx) {
+    const data = window.__GEMINI_STORE__[nonce];
+    if (!data) {
+      document.title = `__GEMINI_CHUNK__:${nonce}:${idx}:ERROR_NO_DATA`;
+      return;
+    }
+    const CHUNK_SIZE = 2800;
+    const start = idx * CHUNK_SIZE;
+    const chunk = data.slice(start, start + CHUNK_SIZE);
+    document.title = `__GEMINI_CHUNK__:${nonce}:${idx}:${chunk}`;
+  },
+
+  cleanup(nonce) {
+    delete window.__GEMINI_STORE__[nonce];
+    if (document.title.startsWith('__GEMINI_')) {
+      document.title = 'Gemini - Session';
+    }
+  }
+};
+
+function isDomainOrSub(host, domain) {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function isSessionAllowedHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return (
+    isDomainOrSub(h, 'gemini.google.com') ||
+    h === 'accounts.google.com'
+  );
+}
+
+function shouldOpenExternally(rawHref, baseHref) {
+  if (!rawHref || typeof rawHref !== 'string') return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed || trimmed.startsWith('#')) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed, baseHref || (typeof window !== 'undefined' && window.location ? window.location.href : 'https://gemini.google.com/'));
+  } catch (_) {
+    return null;
+  }
+  const protocol = (parsed.protocol || '').toLowerCase();
+  if (protocol === 'mailto:' || protocol === 'tel:') {
+    return parsed.href;
+  }
+  if (protocol === 'http:' || protocol === 'https:') {
+    if (!isSessionAllowedHost(parsed.hostname)) {
+      return parsed.href;
+    }
+  }
+  return null;
+}
+
+function notifyOpenExternalUrl(url) {
+  if (!url || typeof document === 'undefined') return;
+  const prevTitle = document.title && !document.title.startsWith('__GEMINI_')
+    ? document.title
+    : 'Gemini - Session';
+  document.title = `__GEMINI_OPEN_URL__:${url}`;
+  setTimeout(() => {
+    if (document.title.startsWith('__GEMINI_OPEN_URL__:')) {
+      document.title = prevTitle;
+    }
+  }, 100);
+}
+
+function installExternalLinkInterceptor() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (window.__GEMINI_EXTERNAL_LINK_HOOKED__) return;
+  window.__GEMINI_EXTERNAL_LINK_HOOKED__ = true;
+
+  document.addEventListener(
+    'click',
+    (e) => {
+      if (!e || e.defaultPrevented) return;
+      if (typeof e.button === 'number' && e.button !== 0 && e.button !== 1) return;
+      const target = e.target;
+      const anchor = target && typeof target.closest === 'function' ? target.closest('a[href]') : null;
+      if (!anchor) return;
+      const rawHref = anchor.getAttribute('href');
+      const extUrl = shouldOpenExternally(rawHref);
+      if (!extUrl) return;
+      e.preventDefault();
+      e.stopPropagation();
+      notifyOpenExternalUrl(extUrl);
+    },
+    true
+  );
+
+  if (typeof window.open === 'function') {
+    const origOpen = window.open.bind(window);
+    window.open = function (url, target, features) {
+      if (typeof url === 'string' && url.length > 0) {
+        const extUrl = shouldOpenExternally(url);
+        if (extUrl) {
+          notifyOpenExternalUrl(extUrl);
+          return null;
+        }
+      }
+      return origOpen(url, target, features);
+    };
+  }
+}
+
+installExternalLinkInterceptor();
+

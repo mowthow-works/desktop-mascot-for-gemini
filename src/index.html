@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Desktop Mascot for Gemini</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="mode-small">
+  <div class="gadget-container">
+    <!-- ヘッダー（ウィンドウドラッグ領域） -->
+    <header class="gadget-header" id="drag-header">
+      <div class="brand-group">
+        <div class="status-dot warning" id="status-dot" title="接続状態"></div>
+        <span class="app-title">Gemini</span>
+        <span class="plan-badge" id="plan-badge">無料プラン</span>
+      </div>
+      <div class="header-controls">
+        <button class="icon-btn" id="btn-open-browser" title="ブラウザで Gemini を開く (R6)">🌐</button>
+        <button class="icon-btn" id="btn-toggle-session" title="セッション画面 (公式UI / ログイン)">🖥️</button>
+        <button class="icon-btn" id="btn-refresh-all" title="すべて即時同期">↻</button>
+        <button class="icon-btn" id="btn-toggle-size" title="サイズ切替 (小 ⇄ 大, R7)">⤢</button>
+        <button class="win-btn" id="btn-minimize" title="最小化">−</button>
+        <button class="win-btn close" id="btn-close" title="閉じる">×</button>
+      </div>
+    </header>
+
+    <!-- ヒーローカード: アバター (R1) ＆ 利用枠メーター (R5) -->
+    <section class="hero-card bubble-on-left" id="hero-card">
+      <!-- 左側: アバター表示＋名称 -->
+      <div class="avatar-column" id="avatar-column">
+        <div class="avatar-holder" id="avatar-holder">
+          <div class="avatar-wrapper" id="avatar-container" title="クリックでリアクション / ダブルクリックで画面を開く">
+            <video id="avatar-video-a" class="avatar-video active" autoplay loop muted playsinline></video>
+            <video id="avatar-video-b" class="avatar-video" autoplay loop muted playsinline></video>
+            <canvas id="avatar-lipsync-canvas" class="avatar-lipsync-canvas" aria-hidden="true"></canvas>
+            <div class="avatar-fallback hidden" id="avatar-fallback">
+              <div class="avatar-ring"></div>
+              <span class="avatar-placeholder-text">Gemini</span>
+              <button class="avatar-fetch-btn" id="btn-fetch-avatar" title="動画取得">取得</button>
+            </div>
+            <div class="mascot-restore-btn" id="mascot-restore-btn" title="通常画面に復元">⤢</div>
+          </div>
+          <div class="unread-badge hidden" id="unread-badge" style="display: none;" title="未読メッセージがあります（クリックで開く）"></div>
+          <button class="mascot-quick-input-btn" id="btn-mascot-quick-input" title="質問を入力 (💬)">💬</button>
+        </div>
+        <div class="avatar-name" id="avatar-name" title="クリックで利用枠を最新化 / ドラッグで移動">
+          <span class="avatar-name-text" id="avatar-name-text">ラッキー</span>
+          <span class="avatar-limit-badge" id="avatar-limit-badge">--%</span>
+          <button class="avatar-update-badge hidden" id="avatar-update-badge" type="button" title="新しいバージョンがあります（クリックで配布ページを開く）">↑</button>
+        </div>
+        <!-- マスコットモード専用: アバターステータスピル (Issue #35: 動作中のみ表示) -->
+        <div class="avatar-status-pill hidden" id="avatar-status-pill">
+          <span class="avatar-status-text" id="avatar-status-text">🛠️ は動作中です</span>
+        </div>
+      </div>
+
+      <!-- マスコットモード専用: クイック1行ミニ入力バー (Issue #27) ＋ おまかせショートカット (Issue #68) -->
+      <div class="mascot-input-bar hidden" id="mascot-input-bar">
+        <div class="mascot-input-tail"></div>
+        <div class="mascot-input-row">
+          <span class="mascot-input-icon">💬</span>
+          <input type="text" class="mascot-input-field" id="mascot-input-field" placeholder="Geminiに質問... (Enterで送信 / Escで閉じる)" autocomplete="off" />
+          <button type="button" class="mascot-input-btn-mic hidden" id="btn-mascot-input-mic" title="音声入力 [トグル]（クリックで録音開始／停止・長押しまたは右クリックでPTTへ切替）"><span class="mascot-mic-icon" id="mascot-mic-icon">🎤</span><span class="mascot-mic-mode-badge" id="mascot-mic-mode-badge">トグル</span></button>
+          <button class="mascot-input-btn-send" id="btn-mascot-input-send" title="送信 (Enter)">➤</button>
+          <button class="mascot-input-btn-close" id="btn-mascot-input-close" title="閉じる (Esc)">×</button>
+        </div>
+        <div class="mascot-stt-status hidden" id="mascot-stt-status" role="status" aria-live="polite"></div>
+        <div class="mascot-shortcut-panel" id="mascot-shortcut-panel">
+          <div class="mascot-shortcut-header">
+            <span class="mascot-shortcut-title">✨ おまかせショートカット</span>
+            <span class="mascot-shortcut-note" id="mascot-shortcut-note">押すと入力欄に入ります（送信で1ターン消費）</span>
+          </div>
+          <div class="mascot-shortcut-chips" id="mascot-shortcut-chips"></div>
+        </div>
+      </div>
+
+      <!-- マスコットモード専用: ルパン風吹き出し -->
+      <div class="mascot-bubble hidden" id="mascot-bubble" title="クリックで通常画面を開く">
+        <div class="mascot-bubble-tail"></div>
+        <div class="mascot-bubble-header">
+          <span class="mascot-bubble-title">Gemini</span>
+          <button type="button" class="mascot-tts-status hidden" id="mascot-tts-status" title="音声読み上げ状態">
+            <span class="mascot-tts-icon-circle" aria-hidden="true">
+              <svg class="mascot-tts-svg" viewBox="0 0 24 24" width="13" height="13" fill="none">
+                <rect class="tts-bar tts-bar-1" x="5.5" y="10" width="2.2" height="7" rx="1.1" fill="currentColor"></rect>
+                <rect class="tts-bar tts-bar-2" x="9.8" y="7.5" width="2.2" height="11" rx="1.1" fill="currentColor"></rect>
+                <rect class="tts-bar tts-bar-3" x="14.1" y="11" width="2.2" height="5" rx="1.1" fill="currentColor"></rect>
+                <path class="tts-sparkle" d="M17.5 3.5L18.4 6.1L21 7L18.4 7.9L17.5 10.5L16.6 7.9L14 7L16.6 6.1L17.5 3.5Z" fill="currentColor"></path>
+              </svg>
+            </span>
+            <span class="mascot-tts-label" id="mascot-tts-label"></span>
+          </button>
+          <button class="mascot-bubble-close" id="btn-bubble-close" title="閉じる">×</button>
+        </div>
+        <div class="mascot-bubble-body"><span class="mascot-bubble-text" id="mascot-bubble-text"></span><span class="mascot-bubble-cursor" id="mascot-bubble-cursor">▍</span><div class="mascot-bubble-options hidden" id="mascot-bubble-options"></div></div>
+      </div>
+
+      <!-- 右側: 利用枠メーター -->
+      <div class="limit-box">
+        <div class="limit-header">
+          <span class="limit-title">利用枠 (Weekly)</span>
+          <span class="limit-percent" id="limit-percent-text">--%</span>
+        </div>
+        <div class="progress-bar-container">
+          <div class="progress-bar" id="limit-progress-bar" style="width: 0%;"></div>
+        </div>
+        <div class="limit-footer">
+          <span class="limit-reset-text" id="limit-reset-text">読み込み中...</span>
+          <button class="btn-micro" id="btn-refresh-limit" title="利用枠を再取得">更新</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- チャットスレッドエリア (R2) -->
+    <section class="chat-section">
+      <div class="chat-header">
+        <span class="chat-header-title">メインチャット</span>
+        <div class="chat-header-actions">
+          <span class="chat-sync-indicator" id="chat-sync-indicator"></span>
+          <select id="msg-limit-select" class="select-micro" title="表示件数">
+            <option value="3">3件</option>
+            <option value="5" selected>5件</option>
+            <option value="10">10件</option>
+            <option value="15">15件</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- メッセージリスト -->
+      <div class="chat-messages" id="chat-messages">
+        <div class="chat-placeholder">
+          <p class="placeholder-main">チャットを読み込んでいます...</p>
+          <p class="placeholder-sub">※ まだ表示されない場合はセッション画面でログインしてください</p>
+          <button class="btn-login-open" id="btn-open-session-empty">🖥️ セッション画面を開く</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- メッセージ入力・送信エリア (R3) -->
+    <footer class="chat-footer">
+      <div class="input-container">
+        <textarea
+          id="chat-input"
+          class="chat-textarea"
+          placeholder="Gemini にメッセージを入力... (Enterで送信)"
+          rows="1"
+        ></textarea>
+        <button id="btn-send-message" class="btn-send" title="送信 (Enter)">
+          <span class="send-icon">➤</span>
+        </button>
+      </div>
+      <div class="footer-tips">
+        <span class="hotkey-tip">ホットキー: <kbd>Ctrl+Shift+G</kbd></span>
+        <div class="health-badges" id="health-badges" title="DOMセレクタ生存状態 (§17)">
+          <span class="health-pill" id="health-r1" title="R1: アバター動画セレクタ">R1</span>
+          <span class="health-pill" id="health-r2" title="R2: チャット履歴セレクタ">R2</span>
+          <span class="health-pill" id="health-r3" title="R3: メッセージ送信セレクタ">R3</span>
+          <span class="health-pill" id="health-r5" title="R5: 利用枠セレクタ">R5</span>
+        </div>
+        <span class="sync-status" id="footer-sync-time">未同期</span>
+      </div>
+    </footer>
+  </div>
+
+  <script src="stt_audio.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

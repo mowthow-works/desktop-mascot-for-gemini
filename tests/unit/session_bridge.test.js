@@ -1,0 +1,860 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const bridgeScriptPath = path.resolve(__dirname, '../../src-tauri/src/session_bridge.js');
+const bridgeScriptContent = fs.readFileSync(bridgeScriptPath, 'utf-8');
+
+describe('session_bridge.js DOM Scraping & Guardrails Suite', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    document.title = 'Muse AI';
+    delete window.__GEMINI_BRIDGE__;
+    delete window.__GEMINI_STORE__;
+    delete window.__GEMINI_CACHED_LIMIT__;
+    delete window.__GEMINI_CACHED_AVATAR_NAME__;
+    delete window.__GEMINI_BLOB_STATE_MAP__;
+    delete window.__GEMINI_SESSION_VISIBLE__;
+    delete window.__GEMINI_FETCHING_LIMIT__;
+    if (window.__GEMINI_PASSIVE_WATCHER__) {
+      clearInterval(window.__GEMINI_PASSIVE_WATCHER__);
+      delete window.__GEMINI_PASSIVE_WATCHER__;
+    }
+    // Load session_bridge.js into window
+    const fn = new Function(bridgeScriptContent);
+    fn();
+  });
+
+  afterEach(() => {
+    if (window.__GEMINI_PASSIVE_WATCHER__) {
+      clearInterval(window.__GEMINI_PASSIVE_WATCHER__);
+      delete window.__GEMINI_PASSIVE_WATCHER__;
+    }
+  });
+
+  it('extractAvatarName: リンク済みの直前行からアバター名を正確に抽出する', () => {
+    document.body.innerHTML = `
+      <aside class="avatar-dock">
+        <div>
+          <video src="blob:https://gemini.google.com/1234"></video>
+          <div>
+            <span>ラッキー</span>
+            <span>リンク済み</span>
+          </div>
+        </div>
+      </aside>
+    `;
+    const el = document.querySelector('aside > div');
+    // jsdom does not implement innerText layout line breaks automatically unless mocked or structured
+    Object.defineProperty(el, 'innerText', {
+      value: 'ラッキー\nリンク済み',
+      configurable: true,
+    });
+
+    const name = window.__GEMINI_BRIDGE__.extractAvatarName();
+    expect(name).toBe('ラッキー');
+  });
+
+  it('getAvatarState (Issue #35, #42): チャット本文内のキーワードを誤検出せず、アバター周辺のステータスのみを検出する', async () => {
+    document.body.innerHTML = `
+      <div class="avatar-header">
+        <video data-hatch-media-owner="avatar-layer" src=""></video>
+        <span class="status-label">リンク済み</span>
+      </div>
+      <main>
+        <div class="group/msg">
+          <div class="prose">現在バッチ処理が動作中です。しばらく待機中になります。</div>
+        </div>
+      </main>
+    `;
+
+    const stateIdle = await window.__GEMINI_BRIDGE__.getAvatarState();
+    expect(stateIdle.state).toBe('idle');
+    expect(stateIdle.statusText).toBe('リンク済み');
+
+    // アバター下のステータスが「考え中...」に変化した場合
+    document.querySelector('.status-label').textContent = '考え中...';
+    const stateWorking = await window.__GEMINI_BRIDGE__.getAvatarState();
+    expect(stateWorking.state).toBe('working');
+    expect(stateWorking.statusText).toBe('考え中...');
+
+    // 「コードを作成中」に変化した場合
+    document.querySelector('.status-label').textContent = 'コードを作成中';
+    const stateMaking = await window.__GEMINI_BRIDGE__.getAvatarState();
+    expect(stateMaking.state).toBe('making_something');
+    expect(stateMaking.statusText).toBe('コードを作成中');
+  });
+
+  it('getMessages (Issue #32): 選択肢ボタンを抽出し、システムボタン（コピー・評価等）を除外し、本文末尾の重複を除去する', async () => {
+    document.body.innerHTML = `
+      <main>
+        <div class="group/msg" id="msg-1">
+          <span class="sr-only">自分:</span>
+          <div class="prose">どの案がいいかな？</div>
+        </div>
+        <div class="group/msg" id="msg-2">
+          <span class="sr-only">アシスタントメッセージ:</span>
+          <div class="prose">2つのプランを用意しました！どちらにしますか？A案で進めるB案で進める</div>
+          <div class="actions">
+            <button aria-label="コピー">コピー</button>
+            <button aria-label="いいね">Good</button>
+            <button class="suggestion-chip">A案で進める</button>
+            <button class="suggestion-chip">B案で進める</button>
+          </div>
+        </div>
+        <textarea placeholder="メッセージを入力"></textarea>
+      </main>
+    `;
+
+    // Configure innerText for jsdom
+    const msg1Prose = document.querySelector('#msg-1 .prose');
+    Object.defineProperty(msg1Prose, 'innerText', { value: 'どの案がいいかな？', configurable: true });
+    const msg2Prose = document.querySelector('#msg-2 .prose');
+    Object.defineProperty(msg2Prose, 'innerText', {
+      value: '2つのプランを用意しました！どちらにしますか？\nA案で進める\nB案で進める',
+      configurable: true,
+    });
+
+    const messages = await window.__GEMINI_BRIDGE__.getMessages(5);
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toEqual({
+      role: 'user',
+      text: 'どの案がいいかな？',
+    });
+    expect(messages[1]).toEqual({
+      role: 'assistant',
+      text: '2つのプランを用意しました！どちらにしますか？',
+      options: ['A案で進める', 'B案で進める'],
+    });
+  });
+
+  it('fetchUsageLimit (Issue #33, #43): 使用済み%またはプログレスバーから残り%を正確に算出する', async () => {
+    document.body.innerHTML = `
+      <div role="dialog">
+        <span class="text-body text-text-primary">Proプラン</span>
+        <div role="progressbar" aria-valuenow="35"></div>
+        <p>35% 使用済み</p>
+        <p>1週間の上限は11月14日にリセットされます</p>
+      </div>
+    `;
+    Object.defineProperty(document.body, 'innerText', {
+      value: 'Proプラン\n35% 使用済み\n1週間の上限は11月14日にリセットされます',
+      configurable: true,
+    });
+
+    const limit = await window.__GEMINI_BRIDGE__.fetchUsageLimit(true);
+    expect(limit.plan_name).toBe('Proプラン');
+    expect(limit.used_percent).toBe(35);
+    expect(limit.remaining_percent).toBe(65);
+    expect(limit.reset_text).toBe('1週間の上限は11月14日にリセットされます');
+  });
+
+  it('fetchUsageLimit (Issue #34): AI回答生成中（停止ボタン存在時）は自動画面遷移を行わずフォールバックまたはキャッシュを返す', async () => {
+    window.__GEMINI_CACHED_LIMIT__ = {
+      plan_name: '無料プラン',
+      used_percent: 20,
+      remaining_percent: 80,
+      reset_text: 'キャッシュ済みリセット日',
+    };
+
+    let settingsClicked = false;
+    document.body.innerHTML = `
+      <button aria-label="設定" id="btn-settings">設定</button>
+      <button aria-label="回答を停止">停止</button>
+    `;
+    Object.defineProperty(document.body, 'innerText', { value: '', configurable: true });
+    document.getElementById('btn-settings').addEventListener('click', () => {
+      settingsClicked = true;
+    });
+
+    // passiveOnly = false で呼んでも、停止ボタンがあるためクリック遷移しないこと
+    const res = await window.__GEMINI_BRIDGE__.fetchUsageLimit(false);
+    expect(settingsClicked).toBe(false);
+    expect(res.remaining_percent).toBe(80);
+  });
+
+  it('checkChatReady (Issue #46): URL正規化比較と入力欄の有効状態を判定する', async () => {
+    document.body.innerHTML = `<textarea placeholder="メッセージを入力"></textarea>`;
+    const currentHref = window.location.href;
+
+    const readySame = await window.__GEMINI_BRIDGE__.checkChatReady(currentHref + '/?__pwa=1#hash');
+    expect(readySame.ready).toBe(true);
+    expect(readySame.urlMatched).toBe(true);
+
+    const readyDiff = await window.__GEMINI_BRIDGE__.checkChatReady('https://gemini.google.com/chat/other-thread-999');
+    expect(readyDiff.ready).toBe(true);
+    expect(readyDiff.urlMatched).toBe(false);
+  });
+
+  it('fetchUsageLimit (Issue #49): 設定クリック後に非同期でモーダル・一般タブ・利用枠DOMが遅延描画される場合でもポーリング待機で確実に取得しモーダルを閉じる', async () => {
+    let settingsClicked = false;
+    let generalTabClicked = false;
+    let modalClosed = false;
+
+    document.body.innerHTML = `
+      <main>
+        <button title="設定" id="btn-settings">⚙️</button>
+        <textarea placeholder="メッセージを入力"></textarea>
+      </main>
+      <div id="modal-root"></div>
+    `;
+
+    const settingsBtn = document.getElementById('btn-settings');
+    settingsBtn.addEventListener('click', () => {
+      if (settingsClicked) return;
+      settingsClicked = true;
+      // 60ms 後にモーダルと「一般」タブが非同期出現
+      setTimeout(() => {
+        const modalRoot = document.getElementById('modal-root');
+        modalRoot.innerHTML = `
+          <div role="dialog" id="settings-dialog">
+            <button role="tab" id="tab-general">一般</button>
+            <button aria-label="閉じる" id="btn-close-modal">×</button>
+            <div id="tab-panel">読み込み中...</div>
+          </div>
+        `;
+        const tabGeneral = document.getElementById('tab-general');
+        tabGeneral.addEventListener('click', () => {
+          if (generalTabClicked) return;
+          generalTabClicked = true;
+          // タブクリックからさらに 120ms 後に API レスポンスによる利用枠が非同期描画
+          setTimeout(() => {
+            const panel = document.getElementById('tab-panel');
+            if (panel) {
+              panel.innerHTML = `
+                <span class="text-body text-text-primary">無料プラン</span>
+                <div><span>42%</span> <span>使用済み</span></div>
+                <p>1週間の上限は11月20日にリセットされます</p>
+              `;
+            }
+          }, 120);
+        });
+
+        const closeBtn = document.getElementById('btn-close-modal');
+        closeBtn.addEventListener('click', () => {
+          modalClosed = true;
+        });
+      }, 60);
+    });
+
+    const res = await window.__GEMINI_BRIDGE__.fetchUsageLimit(false, {
+      pollIntervalMs: 30,
+      maxTabWaitMs: 500,
+      maxLimitWaitMs: 1000,
+      closeWaitMs: 20,
+      navWaitMs: 20,
+    });
+
+    expect(settingsClicked).toBe(true);
+    expect(generalTabClicked).toBe(true);
+    expect(modalClosed).toBe(true);
+    expect(res.plan_name).toBe('無料プラン');
+    expect(res.used_percent).toBe(42);
+    expect(res.remaining_percent).toBe(58);
+    expect(res.reset_text).toBe('1週間の上限は11月20日にリセットされます');
+    expect(window.__GEMINI_CACHED_LIMIT__).toEqual(res);
+  });
+
+  it('scanDomForLimit (Issue #49): プログレスバーのstyle幅や分割ノードから利用枠を正確に抽出する', () => {
+    document.body.innerHTML = `
+      <div role="dialog">
+        <span class="plan-badge">Free Plan</span>
+        <div class="progress-track">
+          <div class="progress-fill" style="width: 28%;"></div>
+        </div>
+        <div>残り 72%</div>
+        <div>リセット: 11月21日</div>
+      </div>
+    `;
+
+    const res = window.__GEMINI_BRIDGE__.scanDomForLimit();
+    expect(res).not.toBeNull();
+    expect(res.plan_name).toBe('Free Plan');
+    expect(res.remaining_percent).toBe(72);
+    expect(res.used_percent).toBe(28);
+    expect(res.reset_text).toBe('リセット: 11月21日');
+  });
+
+  it('fetchUsageLimit (Issue #49 ガードレール): 既に設定ダイアログが開いている状態では値を読み取るのみで絶対に勝手に閉じない', async () => {
+    let closeClicked = false;
+    let escapeDispatched = false;
+
+    document.body.innerHTML = `
+      <div role="dialog" id="user-opened-dialog">
+        <button aria-label="閉じる" id="btn-close-dialog">×</button>
+        <div id="dialog-content">設定メニュー表示中...</div>
+      </div>
+    `;
+
+    document.getElementById('btn-close-dialog').addEventListener('click', () => {
+      closeClicked = true;
+    });
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') escapeDispatched = true;
+    };
+    document.addEventListener('keydown', onKeyDown);
+
+    // 50ms 後にユーザーが一般タブを開いて利用枠が描画されたケース
+    setTimeout(() => {
+      const content = document.getElementById('dialog-content');
+      if (content) {
+        content.innerHTML = `<p>25% 使用済み</p>`;
+      }
+    }, 50);
+
+    const res = await window.__GEMINI_BRIDGE__.fetchUsageLimit(false, {
+      pollIntervalMs: 25,
+      maxTabWaitMs: 300,
+    });
+
+    document.removeEventListener('keydown', onKeyDown);
+
+    expect(res.used_percent).toBe(25);
+    expect(res.remaining_percent).toBe(75);
+    expect(closeClicked).toBe(false);
+    expect(escapeDispatched).toBe(false);
+  });
+
+  it('fetchUsageLimit (Issue #49 ガードレール): バックグラウンドポーリング中にセッション画面が表示された場合、即座に中断してモーダルを勝手に閉じない', async () => {
+    let settingsClicked = false;
+    let closeClicked = false;
+    let escapeDispatched = false;
+
+    document.body.innerHTML = `
+      <main>
+        <button aria-label="設定" id="btn-settings">⚙️</button>
+        <textarea placeholder="メッセージを入力"></textarea>
+      </main>
+      <div id="modal-root"></div>
+    `;
+
+    document.getElementById('btn-settings').addEventListener('click', () => {
+      settingsClicked = true;
+      document.getElementById('modal-root').innerHTML = `
+        <div role="dialog">
+          <button aria-label="閉じる" id="btn-close-modal">×</button>
+          <div id="tab-panel">読み込み中...</div>
+        </div>
+      `;
+      document.getElementById('btn-close-modal').addEventListener('click', () => {
+        closeClicked = true;
+      });
+      // ポーリング途中の 40ms 後にユーザーがセッション画面を開いた（__GEMINI_SESSION_VISIBLE__ = true）
+      setTimeout(() => {
+        window.__GEMINI_SESSION_VISIBLE__ = true;
+      }, 40);
+    });
+
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') escapeDispatched = true;
+    };
+    document.addEventListener('keydown', onKeyDown);
+
+    await window.__GEMINI_BRIDGE__.fetchUsageLimit(false, {
+      pollIntervalMs: 25,
+      maxTabWaitMs: 300,
+      maxLimitWaitMs: 300,
+    });
+
+    document.removeEventListener('keydown', onKeyDown);
+
+    expect(settingsClicked).toBe(true);
+    expect(closeClicked).toBe(false);
+    expect(escapeDispatched).toBe(false);
+  });
+
+  it('inspectReloadSafety (Issue #52): 生成中（停止ボタン）および未送信下書きの有無を正確に判定する', () => {
+    document.body.innerHTML = `
+      <main>
+        <textarea placeholder="メッセージを入力"></textarea>
+      </main>
+    `;
+    const ta = document.querySelector('textarea');
+
+    // 1. 何も入力されておらず停止ボタンも無い場合
+    let safety = window.__GEMINI_BRIDGE__.inspectReloadSafety();
+    expect(safety.isGenerating).toBe(false);
+    expect(safety.hasDraft).toBe(false);
+    expect(safety.draftLength).toBe(0);
+
+    // 2. 空白のみの場合は下書きなし扱い
+    ta.value = '   \n  ';
+    safety = window.__GEMINI_BRIDGE__.inspectReloadSafety();
+    expect(safety.hasDraft).toBe(false);
+
+    // 3. 未送信の下書きがある場合
+    ta.value = 'まだ送っていない質問';
+    safety = window.__GEMINI_BRIDGE__.inspectReloadSafety();
+    expect(safety.hasDraft).toBe(true);
+    expect(safety.draftLength).toBe(10);
+
+    // 4. 下書きを消して停止ボタンが現れた場合（回答生成中）
+    ta.value = '';
+    const stopBtn = document.createElement('button');
+    stopBtn.setAttribute('aria-label', '回答の生成を停止');
+    document.querySelector('main').appendChild(stopBtn);
+    safety = window.__GEMINI_BRIDGE__.inspectReloadSafety();
+    expect(safety.isGenerating).toBe(true);
+    expect(safety.hasDraft).toBe(false);
+  });
+
+  it('外部リンククリックおよび window.open を検知して __GEMINI_OPEN_URL__ タイトル通知を発行する (Issue #54)', () => {
+    document.title = 'Gemini - Session';
+    document.body.innerHTML = `
+      <main>
+        <a id="ext-link" href="https://example.com/docs" target="_blank"><span>外部リンク</span></a>
+        <a id="int-link" href="https://gemini.google.com/thread/abc">内部リンク</a>
+        <a id="oauth-link" href="https://accounts.google.com/o/oauth2/auth">Googleログイン</a>
+      </main>
+    `;
+
+    // 内部リンクはフックしない
+    const intEvent = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+    document.getElementById('int-link').dispatchEvent(intEvent);
+    expect(intEvent.defaultPrevented).toBe(false);
+    expect(document.title).toBe('Gemini - Session');
+
+    // OAuthリンクもフックしない
+    const oauthEvent = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+    document.getElementById('oauth-link').dispatchEvent(oauthEvent);
+    expect(oauthEvent.defaultPrevented).toBe(false);
+    expect(document.title).toBe('Gemini - Session');
+
+    // 外部リンク（子要素 <span> クリック）はフックして __GEMINI_OPEN_URL__ を設定する
+    const extSpan = document.querySelector('#ext-link span');
+    const extEvent = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+    extSpan.dispatchEvent(extEvent);
+    expect(extEvent.defaultPrevented).toBe(true);
+    expect(document.title).toBe('__GEMINI_OPEN_URL__:https://example.com/docs');
+
+    // window.open でも外部URLなら __GEMINI_OPEN_URL__ を設定して null を返す
+    document.title = 'Gemini - Session';
+    const opened = window.open('https://github.com/mowthow-works', '_blank');
+    expect(opened).toBeNull();
+    expect(document.title).toBe('__GEMINI_OPEN_URL__:https://github.com/mowthow-works');
+  });
+
+  it('getAvatarState (Issue #57): アバター親要素フォールバックでアバター名（ラッキー等）を statusText に誤抽出しない', async () => {
+    document.body.innerHTML = `
+      <aside class="avatar-dock">
+        <div id="avatar-box">
+          <video src="blob:https://gemini.google.com/avatar-1"></video>
+          <div>52%</div>
+          <div>ラッキー</div>
+        </div>
+      </aside>
+    `;
+    const box = document.getElementById('avatar-box');
+    Object.defineProperty(box, 'innerText', {
+      value: '52%\nラッキー',
+      configurable: true,
+    });
+    const video = document.querySelector('video');
+    video.__reactProps$test = { avatarState: 'working' };
+
+    const res = await window.__GEMINI_BRIDGE__.getAvatarState();
+    expect(res.state).toBe('working');
+    expect(res.statusText).toBe('');
+  });
+
+  it('getAvatarState (Issue #58): 親要素フォールバックで main チャット欄を含む上位要素のチャット本文を誤抽出しない', async () => {
+    document.body.innerHTML = `
+      <div id="layout-root">
+        <div id="avatar-wrap">
+          <div id="avatar-box">
+            <video src="blob:https://gemini.google.com/avatar-2"></video>
+            <div>ラッキー</div>
+          </div>
+        </div>
+        <main>
+          <div class="group/msg">
+            <div class="prose">- リフォームとのダブリ：なしと確認</div>
+          </div>
+        </main>
+      </div>
+    `;
+    const layoutRoot = document.getElementById('layout-root');
+    Object.defineProperty(layoutRoot, 'innerText', {
+      value: 'ラッキー\n- リフォームとのダブリ：なしと確認',
+      configurable: true,
+    });
+    const video = document.querySelector('video');
+    video.__reactProps$test = { avatarState: 'working' };
+
+    const res = await window.__GEMINI_BRIDGE__.getAvatarState();
+    expect(res.state).toBe('working');
+    expect(res.statusText).toBe('');
+  });
+
+  it('fetchUsageLimit / inspectReloadSafety (Issue #63): Desktop 等の部分一致や無効な停止ボタンを生成中と誤検出しない', async () => {
+    let settingsClicked = false;
+    document.body.innerHTML = `
+      <button aria-label="Desktop mode">Desktop</button>
+      <button aria-label="Stop generating" disabled>Stop</button>
+      <button aria-label="Stop response" style="display: none">Stop</button>
+      <button aria-label="設定" id="btn-settings">設定</button>
+    `;
+    Object.defineProperty(document.body, 'innerText', { value: '', configurable: true });
+    document.getElementById('btn-settings').addEventListener('click', () => {
+      settingsClicked = true;
+      const dlg = document.createElement('div');
+      dlg.setAttribute('role', 'dialog');
+      dlg.innerHTML = '<div role="progressbar" aria-valuenow="25"></div><span>25% 使用済み</span>';
+      document.body.appendChild(dlg);
+      Object.defineProperty(document.body, 'innerText', { value: '25% 使用済み', configurable: true });
+    });
+
+    const safety = window.__GEMINI_BRIDGE__.inspectReloadSafety();
+    expect(safety.isGenerating).toBe(false);
+
+    const res = await window.__GEMINI_BRIDGE__.fetchUsageLimit(false, {
+      pollIntervalMs: 10,
+      maxTabWaitMs: 50,
+      maxLimitWaitMs: 50,
+      closeWaitMs: 10,
+      navWaitMs: 10,
+    });
+    expect(settingsClicked).toBe(true);
+    expect(res.used_percent).toBe(25);
+    expect(res.remaining_percent).toBe(75);
+  });
+
+  it('fetchUsageLimit (Issue #63): 2段階メニュー（設定ボタン → ポップオーバー内「設定」 → 設定モーダル）を辿って利用枠を取得する', async () => {
+    document.body.innerHTML = `<button aria-label="設定" id="btn-settings">設定</button>`;
+    Object.defineProperty(document.body, 'innerText', { value: '', configurable: true });
+
+    let subSettingsClicked = false;
+    document.getElementById('btn-settings').addEventListener('click', () => {
+      const popover = document.createElement('div');
+      popover.setAttribute('role', 'dialog');
+      popover.id = 'popover-menu';
+      popover.innerHTML = `
+        <button>キーボードショートカット</button>
+        <button>アプリをダウンロード</button>
+        <button>問題を報告</button>
+        <button id="btn-sub-settings">設定</button>
+      `;
+      document.body.appendChild(popover);
+
+      document.getElementById('btn-sub-settings').addEventListener('click', () => {
+        subSettingsClicked = true;
+        popover.remove();
+        const modal = document.createElement('div');
+        modal.setAttribute('role', 'dialog');
+        modal.innerHTML = `
+          <button role="tab" id="tab-general">一般</button>
+          <button aria-label="閉じる" id="btn-close">×</button>
+        `;
+        document.body.appendChild(modal);
+        document.getElementById('tab-general').addEventListener('click', () => {
+          const content = document.createElement('div');
+          content.innerHTML = '<div role="progressbar" aria-valuenow="21"></div><span>21% 使用済み</span>';
+          modal.appendChild(content);
+          Object.defineProperty(document.body, 'innerText', { value: '21% 使用済み', configurable: true });
+        });
+        document.getElementById('btn-close').addEventListener('click', () => modal.remove());
+      });
+    });
+
+    const res = await window.__GEMINI_BRIDGE__.fetchUsageLimit(false, {
+      pollIntervalMs: 10,
+      maxTabWaitMs: 80,
+      maxLimitWaitMs: 80,
+      closeWaitMs: 10,
+      navWaitMs: 10,
+    });
+    expect(subSettingsClicked).toBe(true);
+    expect(res.used_percent).toBe(21);
+    expect(res.remaining_percent).toBe(79);
+  });
+
+  it('fetchUsageLimit (Issue #67): role="dialog"無しのポップオーバーや「設定Ctrl+,」表記の2段階メニューにも対応する', async () => {
+    document.body.innerHTML = `<button aria-label="設定" id="btn-settings">設定</button>`;
+    Object.defineProperty(document.body, 'innerText', { value: '', configurable: true });
+
+    let subSettingsClicked = false;
+    document.getElementById('btn-settings').addEventListener('click', () => {
+      const popover = document.createElement('div');
+      popover.className = 'popover-content';
+      popover.innerHTML = `
+        <button>キーボードショートカット<span>Ctrl+/</span></button>
+        <button>アプリをダウンロード</button>
+        <button>問題を報告</button>
+        <button id="btn-sub-settings">設定<span>Ctrl+,</span></button>
+      `;
+      document.body.appendChild(popover);
+
+      document.getElementById('btn-sub-settings').addEventListener('click', () => {
+        subSettingsClicked = true;
+        popover.remove();
+        const modal = document.createElement('div');
+        modal.setAttribute('role', 'dialog');
+        modal.innerHTML = `
+          <button role="tab" id="tab-general">一般</button>
+          <button aria-label="閉じる" id="btn-close">×</button>
+        `;
+        document.body.appendChild(modal);
+        document.getElementById('tab-general').addEventListener('click', () => {
+          const content = document.createElement('div');
+          content.innerHTML = '<div role="progressbar" aria-valuenow="29"></div><span>29% 使用済み</span>';
+          modal.appendChild(content);
+          Object.defineProperty(document.body, 'innerText', { value: '29% 使用済み', configurable: true });
+        });
+        document.getElementById('btn-close').addEventListener('click', () => modal.remove());
+      });
+    });
+
+    const res = await window.__GEMINI_BRIDGE__.fetchUsageLimit(false, {
+      pollIntervalMs: 10,
+      maxTabWaitMs: 80,
+      maxLimitWaitMs: 80,
+      closeWaitMs: 10,
+      navWaitMs: 10,
+    });
+    expect(subSettingsClicked).toBe(true);
+    expect(res.used_percent).toBe(29);
+    expect(res.remaining_percent).toBe(71);
+  });
+
+  it('scanDomForLimit / fetchUsageLimit (Issue #71): チャット本文や設定外プログレスバーを誤抽出せず設定モーダルから正しく取得する', async () => {
+    let settingsClicked = false;
+    document.body.innerHTML = `
+      <main>
+        <div class="group/msg">
+          <div class="prose">
+            <p>現在の表示では 93%使用済み（残り 7%）になっています。</p>
+            <p>リセット → 残量は 99% が正解</p>
+            <div role="progressbar" aria-valuenow="93"></div>
+          </div>
+        </div>
+        <div class="upload-progress" role="progressbar" aria-valuenow="93"></div>
+        <button aria-label="設定" id="btn-settings">設定</button>
+        <textarea placeholder="メッセージを入力"></textarea>
+      </main>
+    `;
+    Object.defineProperty(document.body, 'innerText', {
+      value: '93%使用済み\n残り 7%\nリセット → 残量は 99% が正解',
+      configurable: true,
+    });
+
+    // チャット画面の段階では設定外 DOM を一切拾わず null を返すこと
+    expect(window.__GEMINI_BRIDGE__.scanDomForLimit()).toBeNull();
+
+    document.getElementById('btn-settings').addEventListener('click', () => {
+      settingsClicked = true;
+      const modal = document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      modal.innerHTML = `
+        <button role="tab" id="tab-general">一般</button>
+        <button aria-label="閉じる" id="btn-close">×</button>
+      `;
+      document.body.appendChild(modal);
+      document.getElementById('tab-general').addEventListener('click', () => {
+        const panel = document.createElement('div');
+        panel.innerHTML = `
+          <span class="text-body text-text-primary">無料プラン</span>
+          <div>1%使用済み</div>
+          <div>1週間の上限は11月28日にリセットされます</div>
+        `;
+        modal.appendChild(panel);
+      });
+      document.getElementById('btn-close').addEventListener('click', () => modal.remove());
+    });
+
+    const res = await window.__GEMINI_BRIDGE__.fetchUsageLimit(false, {
+      pollIntervalMs: 10,
+      maxTabWaitMs: 80,
+      maxLimitWaitMs: 80,
+      closeWaitMs: 10,
+      navWaitMs: 10,
+    });
+    expect(settingsClicked).toBe(true);
+    expect(res.plan_name).toBe('無料プラン');
+    expect(res.used_percent).toBe(1);
+    expect(res.remaining_percent).toBe(99);
+    expect(res.reset_text).toBe('1週間の上限は11月28日にリセットされます');
+  });
+
+  it('scanDomForLimit (Issue #71): 明示テキストをプログレスバーより優先し、フォールバック時は親要素のラベルを正しく判定する', () => {
+    // 1. ダイアログ内に明示テキストと別値のプログレスバーが共存する場合、明示テキストを優先
+    document.body.innerHTML = `
+      <div role="dialog">
+        <span class="text-body text-text-primary">無料プラン</span>
+        <div role="progressbar" aria-valuenow="7"></div>
+        <div>1%使用済み</div>
+        <div>1週間の上限は11月28日にリセットされます</div>
+      </div>
+    `;
+    const explicitRes = window.__GEMINI_BRIDGE__.scanDomForLimit();
+    expect(explicitRes).not.toBeNull();
+    expect(explicitRes.used_percent).toBe(1);
+    expect(explicitRes.remaining_percent).toBe(99);
+
+    // 2. 明示テキストが無い場合はプログレスバーへフォールバックし、bar自身ではなく親要素の「残り」を判定する
+    document.body.innerHTML = `
+      <div role="dialog">
+        <span class="text-body text-text-primary">無料プラン</span>
+        <div class="usage-box">
+          <span>残り</span>
+          <div role="progressbar" aria-valuenow="99"></div>
+        </div>
+      </div>
+    `;
+    const fallbackRes = window.__GEMINI_BRIDGE__.scanDomForLimit();
+    expect(fallbackRes).not.toBeNull();
+    expect(fallbackRes.remaining_percent).toBe(99);
+    expect(fallbackRes.used_percent).toBe(1);
+  });
+
+  it('fetchUsageLimit (Issue #71): ダイアログ外の「閉じる」ボタンをダイアログ開状態と誤判定しない', async () => {
+    let settingsClicked = false;
+    document.body.innerHTML = `
+      <aside>
+        <button aria-label="閉じる" id="btn-sidebar-close">×</button>
+      </aside>
+      <main>
+        <button aria-label="設定" id="btn-settings">設定</button>
+        <textarea placeholder="メッセージを入力"></textarea>
+      </main>
+    `;
+
+    document.getElementById('btn-settings').addEventListener('click', () => {
+      settingsClicked = true;
+      const modal = document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      modal.innerHTML = `
+        <button role="tab" id="tab-general">一般</button>
+        <button aria-label="閉じる" id="btn-close">×</button>
+      `;
+      document.body.appendChild(modal);
+      document.getElementById('tab-general').addEventListener('click', () => {
+        const panel = document.createElement('div');
+        panel.innerHTML = `
+          <span class="text-body text-text-primary">無料プラン</span>
+          <div>1%使用済み</div>
+          <div>1週間の上限は11月28日にリセットされます</div>
+        `;
+        modal.appendChild(panel);
+      });
+      document.getElementById('btn-close').addEventListener('click', () => modal.remove());
+    });
+
+    const safety = window.__GEMINI_BRIDGE__.inspectReloadSafety();
+    expect(safety.isDialogOpen).toBe(false);
+
+    const res = await window.__GEMINI_BRIDGE__.fetchUsageLimit(false, {
+      pollIntervalMs: 10,
+      maxTabWaitMs: 80,
+      maxLimitWaitMs: 80,
+      closeWaitMs: 10,
+      navWaitMs: 10,
+    });
+    expect(settingsClicked).toBe(true);
+    expect(res.used_percent).toBe(1);
+    expect(res.remaining_percent).toBe(99);
+    expect(window.__GEMINI_LAST_LIMIT_TRACE__).not.toContain('dialog_open_fallback');
+  });
+
+  it('getAvatarState (Issue #77): サイドバーの履歴スレッドタイトルや離れた位置の要素をステータス誤抽出せず、アバター直下の正規ステータスのみ抽出する', async () => {
+    document.body.innerHTML = `
+      <aside>
+        <div class="sidebar-avatar-box">
+          <video data-hatch-media-owner="avatar-layer" src=""></video>
+          <div>ラッキー</div>
+        </div>
+        <nav>
+          <ul>
+            <li role="listitem"><a href="/thread/1"><span>M5Stack エミュレータ作成の冒険</span></a></li>
+            <li role="listitem"><a href="/thread/2"><span>エラー調査と確認メモ</span></a></li>
+          </ul>
+        </nav>
+        <div class="far-away-status">コードを作成中</div>
+      </aside>
+    `;
+
+    // 1. サイドバー履歴に「作成」「調査」「確認」が入っていても誤抽出せず idle のまま
+    const resIdle = await window.__GEMINI_BRIDGE__.getAvatarState();
+    expect(resIdle.state).toBe('idle');
+    expect(resIdle.statusText).toBe('');
+
+    // 2. 幾何学的位置が離れている要素（アバター下端から 300px 離れた場所）は除外し、アバター直下のみ抽出する
+    const video = document.querySelector('video');
+    const farEl = document.querySelector('.far-away-status');
+    const avatarBox = document.querySelector('.sidebar-avatar-box');
+    const realStatus = document.createElement('span');
+    realStatus.className = 'real-status';
+    realStatus.textContent = '作業中';
+    avatarBox.appendChild(realStatus);
+
+    video.getBoundingClientRect = () => ({ left: 20, top: 20, right: 140, bottom: 140, width: 120, height: 120 });
+    farEl.getBoundingClientRect = () => ({ left: 20, top: 450, right: 140, bottom: 470, width: 120, height: 20 });
+    realStatus.getBoundingClientRect = () => ({ left: 40, top: 150, right: 120, bottom: 170, width: 80, height: 20 });
+
+    const resWorking = await window.__GEMINI_BRIDGE__.getAvatarState();
+    expect(resWorking.state).toBe('working');
+    expect(resWorking.statusText).toBe('作業中');
+  });
+
+  it('installExternalLinkInterceptor (Issue #85): facebook.com/aymh/redirect-cycle や auth.meta.com では外部ブラウザを起動せず、一般外部リンクのみ __GEMINI_OPEN_URL__ を通知する', () => {
+    document.title = 'Gemini - Session';
+    document.body.innerHTML = `
+      <a id="fb-aymh" href="https://www.facebook.com/aymh/redirect-cycle/?t=6&rcs=ATo806d3wC1vcNNPssa">FB Redirect</a>
+      <a id="meta-auth" href="https://auth.meta.com/login">Meta Auth</a>
+      <a id="ext-link" href="https://github.com/mowthow-works/desktop-mascot-for-muse">GitHub</a>
+    `;
+
+    document.getElementById('fb-aymh').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    expect(document.title).toBe('Gemini - Session');
+
+    document.getElementById('meta-auth').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    expect(document.title).toBe('Gemini - Session');
+
+    window.open('https://www.facebook.com/aymh/redirect-cycle/?t=6&rcs=dummy', '_blank');
+    expect(document.title).toBe('Gemini - Session');
+
+    document.getElementById('ext-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    expect(document.title).toBe('__GEMINI_OPEN_URL__:https://github.com/mowthow-works/desktop-mascot-for-muse');
+  });
+
+  it('getMessagesMeta (Issue #86): limit を超える件数でも DOM 総件数と末尾 user/assistant インデックスを正確に返す', async () => {
+    const items = [
+      { role: 'user', text: '1つ目' },
+      { role: 'assistant', text: 'うん' },
+      { role: 'user', text: '2つ目' },
+      { role: 'assistant', text: '了解' },
+      { role: 'user', text: '同じ質問' },
+      { role: 'assistant', text: 'うん' },
+      { role: 'user', text: '同じ質問' },
+    ];
+    document.body.innerHTML = `
+      <main>
+        ${items
+          .map((m, idx) => {
+            const label = m.role === 'user' ? '自分:' : 'アシスタントメッセージ:';
+            return `<div class="group/msg" id="m-${idx}"><span class="sr-only">${label}</span><div class="prose">${m.text}</div></div>`;
+          })
+          .join('')}
+        <textarea placeholder="メッセージを入力"></textarea>
+      </main>
+    `;
+    items.forEach((m, idx) => {
+      const prose = document.querySelector(`#m-${idx} .prose`);
+      Object.defineProperty(prose, 'innerText', { value: m.text, configurable: true });
+    });
+
+    const metaLight = await window.__GEMINI_BRIDGE__.getMessagesMeta(3);
+    expect(metaLight.total_count).toBe(7);
+    expect(metaLight.user_count).toBe(4);
+    expect(metaLight.assistant_count).toBe(3);
+    expect(metaLight.last_user_index).toBe(6);
+    expect(metaLight.last_assistant_index).toBe(5);
+    expect(metaLight.latest_assistant.text).toBe('うん');
+    expect(metaLight.messages).toEqual([]);
+
+    const metaWithList = await window.__GEMINI_BRIDGE__.getMessagesMeta(3, true);
+    expect(metaWithList.messages.length).toBe(3);
+    expect(metaWithList.messages[2].text).toBe('同じ質問');
+  });
+});

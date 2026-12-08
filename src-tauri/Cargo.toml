@@ -1,0 +1,43 @@
+[package]
+name = "desktop-mascot-for-gemini"
+version = "0.1.0"
+description = "Desktop mascot for Windows to interact with Gemini Web"
+license = "MIT"
+authors = ["kusak"]
+edition = "2021"
+
+[lib]
+name = "desktop_mascot_for_gemini_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["devtools", "tray-icon"] }
+tauri-plugin-opener = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+urlencoding = "2.1"
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1", features = ["time", "net", "io-util", "sync"] }
+base64 = "0.22"
+getrandom = "0.3"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Power",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

@@ -1,0 +1,35 @@
+{
+  "idle_threshold_sec": 180,
+  "action_interval_sec": 180,
+  "default_action_duration_sec": 30,
+  "touch_reaction_duration_sec": 8,
+  "bubble_display_duration_sec": 30,
+  "avoid_repeat_video": true,
+  "sound_enabled": true,
+  "sound_volume": 30,
+  "tts": {
+    "enabled": false,
+    "endpoint_url": "http://127.0.0.1:8080/tts",
+    "volume": 80,
+    "timeout_sec": 30
+  },
+  "stt": {
+    "enabled": false,
+    "endpoint_url": "http://127.0.0.1:8081",
+    "timeout_sec": 30,
+    "auto_send": false,
+    "recording_mode": "toggle",
+    "silence_auto_stop": false,
+    "ptt_key": "ControlRight"
+  },
+  "live_quotes": {
+    "enabled": false,
+    "target_mode": "main",
+    "custom_chat_url": "",
+    "batch_count": 4,
+    "min_interval_min": 60,
+    "daily_limit": 6,
+    "quiet_hours_start": "22:00",
+    "quiet_hours_end": "07:00"
+  }
+}

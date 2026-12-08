@@ -1,0 +1,124 @@
+{
+  "touch_reactions": [
+    "はーい！呼んだ？",
+    "なになに〜？",
+    "ここにいるよ！",
+    "がんばろうね！",
+    "何か聞きたいことある？",
+    "えへへ、よろしくね！"
+  ],
+  "default_idle_quotes": [
+    "いつでも呼んでね！",
+    "今日もいい天気だね〜",
+    "お茶でも飲んで一息つこう！",
+    "何か手伝えることがあったら言ってね！"
+  ],
+  "time_specific_quotes": {
+    "morning": [
+      "おはよう！今日もいい一日にしようね！",
+      "朝ごはん、ちゃんと食べた？",
+      "今日も元気にがんばろう！"
+    ],
+    "afternoon": [
+      "お昼ご飯食べた？午後もファイト！",
+      "集中しすぎは禁物だよ、少し伸びしてみて！",
+      "お茶でも飲んで一息つこう〜"
+    ],
+    "evening": [
+      "今日もお疲れさま！",
+      "夕飯は何にするの〜？",
+      "今日の作業も一段落したかな？"
+    ],
+    "night": [
+      "夜更かしは体に毒だよ〜",
+      "そろそろ休む時間かも…おやすみなさい",
+      "遅くまでお仕事お疲れさま。無理しないでね"
+    ]
+  },
+  "videos": {
+    "eating.mp4": {
+      "enabled": true,
+      "min_idle_sec": 0,
+      "max_idle_sec": null,
+      "time_ranges": ["00:00-23:59"],
+      "duration_sec": 20,
+      "weight": 2,
+      "quote_probability": 1.0,
+      "quotes": [
+        "もぐもぐ…たい焼き、甘くておいしい〜！",
+        "ちょっとおやつタイムにするね♪",
+        "頭を使ったあとは甘いものに限るね！"
+      ]
+    },
+    "makeup.mp4": {
+      "enabled": true,
+      "min_idle_sec": 0,
+      "max_idle_sec": null,
+      "time_ranges": ["00:00-23:59"],
+      "duration_sec": 20,
+      "weight": 1,
+      "quote_probability": 1.0,
+      "quotes": [
+        "ちょっと身だしなみチェック中…♪",
+        "よし、今日もバッチリかな！",
+        "パタパタ…どう？似合うかな？"
+      ]
+    },
+    "sleeping.mp4": {
+      "enabled": true,
+      "min_idle_sec": 0,
+      "max_idle_sec": null,
+      "time_ranges": ["00:00-23:59"],
+      "duration_sec": 40,
+      "weight": 1,
+      "quote_probability": 1.0,
+      "quotes": [
+        "すやぁ…ちょっとだけうたた寝…",
+        "ふぁ〜…少し眠くなってきちゃった…zzZ",
+        "むにゃむにゃ…いつでも起こしてね…"
+      ]
+    },
+    "smartphone.mp4": {
+      "enabled": true,
+      "min_idle_sec": 0,
+      "max_idle_sec": null,
+      "time_ranges": ["00:00-23:59"],
+      "duration_sec": 20,
+      "weight": 3,
+      "quote_probability": 1.0,
+      "quotes": [
+        "スマホでちょっとトレンドチェック中〜",
+        "ふむふむ、面白いニュース見つけたよ！",
+        "何か新しい連絡きてないかな〜"
+      ]
+    },
+    "waking.mp4": {
+      "enabled": true,
+      "min_idle_sec": 0,
+      "max_idle_sec": null,
+      "time_ranges": ["00:00-23:59"],
+      "duration_sec": 30,
+      "weight": 3,
+      "quote_probability": 1.0,
+      "quotes": [
+        "ふぁ〜、背伸び！リフレッシュ完了！",
+        "ずっと座ってたから、ちょっとストレッチ♪",
+        "いつでも動けるように準備万端だよ！"
+      ]
+    },
+    "working.mp4": {
+      "enabled": true,
+      "min_idle_sec": 0,
+      "max_idle_sec": null,
+      "time_ranges": ["00:00-23:59"],
+      "duration_sec": 30,
+      "weight": 4,
+      "quote_probability": 1.0,
+      "quotes": [
+        "カタカタ…次のタスクの予習をしておくね！",
+        "今のうちにちょっとメモを整理中…",
+        "いつでもサポートできるように準備中だよ！"
+      ]
+    }
+  }
+}

@@ -1,0 +1,6164 @@
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, Submenu};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_autostart::ManagerExt;
+use base64::prelude::*;
+
+mod mcp_server;
+
+const EMBEDDED_SETTING_JSON: &str = include_str!("../assets/avatars/setting.json");
+const EMBEDDED_QUOTES_JSON: &str = include_str!("../assets/avatars/plugin/quotes.json");
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PluginVideoItem {
+    pub name: String,
+    pub data_url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PluginConfigsPayload {
+    pub setting: serde_json::Value,
+    pub quotes: serde_json::Value,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AvatarVideoPack {
+    pub idle: String,
+    pub waking: String,
+    pub working: String,
+    pub making_something: String,
+    pub milestone_level_up: String,
+    pub plugins: Vec<PluginVideoItem>,
+    pub setting: serde_json::Value,
+    pub quotes: serde_json::Value,
+}
+
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static CURRENT_DOC_TITLE: OnceLock<Mutex<String>> = OnceLock::new();
+static BRIDGE_BUSY: AtomicBool = AtomicBool::new(false);
+static SESSION_RELOADING: AtomicBool = AtomicBool::new(false);
+static PENDING_POST_RESUME_RECOVERY: AtomicBool = AtomicBool::new(false);
+static LAST_OS_POWER_RESUME_MS: AtomicU64 = AtomicU64::new(0);
+static POWER_RESUME_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+const OS_POWER_RESUME_DEBOUNCE_MS: u64 = 10_000;
+const OS_POWER_RESUME_RETRY_DELAYS_MS: &[u64] = &[3_000, 4_000, 8_000];
+const OS_POWER_RESUME_STALE_GEN_WAIT_MS: u64 = 15_000;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn should_accept_power_resume_event(last_resume_ms: u64, now_ms: u64, debounce_ms: u64) -> bool {
+    last_resume_ms == 0 || now_ms.saturating_sub(last_resume_ms) >= debounce_ms
+}
+
+fn plan_power_resume_retry_delay_ms(attempt_index: usize) -> Option<u64> {
+    OS_POWER_RESUME_RETRY_DELAYS_MS.get(attempt_index).copied()
+}
+
+fn is_session_foreground_active(
+    is_visible: bool,
+    is_minimized: bool,
+    is_focused: bool,
+    doc_has_focus: bool,
+) -> bool {
+    is_visible && !is_minimized && (is_focused || doc_has_focus)
+}
+
+fn is_stale_generating_after_resume(
+    before_text: Option<&str>,
+    after_text: Option<&str>,
+    is_generating_after: bool,
+    has_draft: bool,
+    is_foreground_active: bool,
+    mcp_pending: bool,
+) -> bool {
+    !is_foreground_active
+        && !has_draft
+        && !mcp_pending
+        && is_generating_after
+        && before_text == after_text
+}
+
+struct SessionReloadGuard;
+impl Drop for SessionReloadGuard {
+    fn drop(&mut self) {
+        SESSION_RELOADING.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SessionReloadResult {
+    pub executed: bool,
+    pub success: bool,
+    pub reason: String,
+    pub skipped_reason: Option<String>,
+    pub before_url: String,
+    pub after_url: String,
+    pub url_matched: bool,
+    pub ready: bool,
+}
+
+pub fn format_recovery_log_line(timestamp: &str, event: &str, detail: &str) -> String {
+    format!("[{}] [{}] {}\n", timestamp, event, detail)
+}
+
+pub fn append_recovery_log_to_path(log_path: &std::path::Path, event: &str, detail: &str) {
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() > 1_048_576 {
+            let old_path = log_path.with_extension("log.old");
+            let _ = fs::remove_file(&old_path);
+            let _ = fs::rename(log_path, &old_path);
+        }
+    }
+    let ts = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let line = format_recovery_log_line(&ts, event, detail);
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn append_recovery_log(app: &AppHandle, event: &str, detail: &str) {
+    if let Ok(data_dir) = app.path().app_local_data_dir() {
+        let log_path = data_dir.join("session_recovery.log");
+        append_recovery_log_to_path(&log_path, event, detail);
+    }
+}
+
+fn doc_title_store() -> &'static Mutex<String> {
+    CURRENT_DOC_TITLE.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn get_latest_doc_title() -> Option<String> {
+    doc_title_store().lock().ok().map(|s| s.clone())
+}
+
+struct BridgeLockGuard;
+impl Drop for BridgeLockGuard {
+    fn drop(&mut self) {
+        BRIDGE_BUSY.store(false, Ordering::Release);
+    }
+}
+
+async fn acquire_bridge_lock() -> BridgeLockGuard {
+    while BRIDGE_BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    BridgeLockGuard
+}
+
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+const SESSION_URL: &str = "https://gemini.google.com/app";
+const BROWSER_URL: &str = "https://gemini.google.com/app";
+const RELEASES_ATOM_URL: &str = "https://github.com/mowthow-works/desktop-mascot-for-gemini/releases.atom";
+const RELEASE_DISTRIBUTION_URL: &str = "https://github.com/mowthow-works/desktop-mascot-for-gemini/releases";
+const UPDATE_CHECK_INTERVAL_SEC: i64 = 6 * 3600;
+const UPDATE_RETRY_COOLDOWN_SEC: i64 = 30 * 60;
+const UPDATE_SNOOZE_DURATION_SEC: i64 = 24 * 3600;
+static LAST_UPDATE_ATTEMPT_EPOCH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+const SMALL_WIDTH: f64 = 360.0;
+const SMALL_HEIGHT: f64 = 580.0;
+const LARGE_WIDTH: f64 = 1024.0;
+const LARGE_HEIGHT: f64 = 768.0;
+
+static SESSION_BRIDGE_JS: &str = include_str!("session_bridge.js");
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ChatMessage {
+    pub role: String, // "user" or "assistant"
+    pub text: String,
+    #[serde(default)]
+    pub options: Option<Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct UsageLimitInfo {
+    pub plan_name: String,
+    pub used_percent: Option<u32>,
+    pub remaining_percent: Option<u32>,
+    pub reset_text: String,
+    pub updated_at: String,
+}
+
+fn default_avatar_name() -> String {
+    "Gemini".to_string()
+}
+
+fn default_last_normal_mode() -> String {
+    "small".to_string()
+}
+
+fn default_mascot_scale() -> String {
+    "standard".to_string()
+}
+
+fn default_mascot_bubble_on_left() -> bool {
+    true
+}
+
+fn default_update_notify_enabled() -> bool {
+    false
+}
+
+fn default_mcp_port() -> u16 {
+    mcp_server::DEFAULT_MCP_PORT
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct UpdateCheckResponse {
+    pub update_available: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub show_badge: bool,
+    pub show_bubble: bool,
+    pub distribution_url: String,
+    pub notify_enabled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GadgetConfig {
+    pub size_mode: String, // "small", "large", or "mascot"
+    #[serde(default = "default_last_normal_mode")]
+    pub last_normal_mode: String, // "small" or "large"
+    pub message_limit: usize,
+    pub hotkey: String,
+    #[serde(default = "default_avatar_name")]
+    pub avatar_name: String,
+    #[serde(default = "default_mascot_scale")]
+    pub mascot_scale: String, // "small", "standard", or "large"
+    #[serde(default = "default_mascot_bubble_on_left")]
+    pub mascot_bubble_on_left: bool,
+    pub last_limit_info: Option<UsageLimitInfo>,
+    #[serde(default)]
+    pub small_pos: Option<(i32, i32)>,
+    #[serde(default)]
+    pub large_pos: Option<(i32, i32)>,
+    #[serde(default)]
+    pub mascot_pos: Option<(i32, i32)>,
+    #[serde(default)]
+    pub session_pos: Option<(i32, i32)>,
+    #[serde(default)]
+    pub session_size: Option<(f64, f64)>,
+    #[serde(default)]
+    pub autostart_enabled: Option<bool>,
+    #[serde(default = "default_update_notify_enabled")]
+    pub update_notify_enabled: bool,
+    #[serde(default)]
+    pub update_last_checked_epoch: Option<i64>,
+    #[serde(default)]
+    pub update_latest_version: Option<String>,
+    #[serde(default)]
+    pub update_notified_version: Option<String>,
+    #[serde(default)]
+    pub update_skipped_version: Option<String>,
+    #[serde(default)]
+    pub update_snooze_until_epoch: Option<i64>,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    #[serde(default)]
+    pub mcp_auth_token: Option<String>,
+}
+
+impl Default for GadgetConfig {
+    fn default() -> Self {
+        Self {
+            size_mode: "mascot".to_string(),
+            last_normal_mode: "small".to_string(),
+            message_limit: 5,
+            hotkey: "Ctrl+Shift+G".to_string(),
+            avatar_name: default_avatar_name(),
+            mascot_scale: default_mascot_scale(),
+            mascot_bubble_on_left: default_mascot_bubble_on_left(),
+            last_limit_info: None,
+            small_pos: None,
+            large_pos: None,
+            mascot_pos: None,
+            session_pos: None,
+            session_size: None,
+            autostart_enabled: None,
+            update_notify_enabled: default_update_notify_enabled(),
+            update_last_checked_epoch: None,
+            update_latest_version: None,
+            update_notified_version: None,
+            update_skipped_version: None,
+            update_snooze_until_epoch: None,
+            mcp_enabled: false,
+            mcp_port: default_mcp_port(),
+            mcp_auth_token: None,
+        }
+    }
+}
+
+static CONFIG_STORE: OnceLock<Mutex<Option<GadgetConfig>>> = OnceLock::new();
+static LAST_MASCOT_POS: OnceLock<Mutex<Option<(i32, i32)>>> = OnceLock::new();
+static IS_RESTORING_MASCOT: AtomicBool = AtomicBool::new(false);
+static CONFIG_SAVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
+
+const MASCOT_HIT_PADDING: f64 = 4.0;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct HitRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Default)]
+struct MascotHitState {
+    is_mascot_mode: bool,
+    rects: Vec<HitRect>,
+    last_ignored: Option<bool>,
+}
+
+static MASCOT_HIT_STATE: OnceLock<Mutex<MascotHitState>> = OnceLock::new();
+
+fn mascot_hit_state_mutex() -> &'static Mutex<MascotHitState> {
+    MASCOT_HIT_STATE.get_or_init(|| Mutex::new(MascotHitState::default()))
+}
+
+fn is_cursor_in_hit_rects(
+    cursor_physical: (f64, f64),
+    win_physical: (i32, i32),
+    scale_factor: f64,
+    rects: &[HitRect],
+) -> bool {
+    if rects.is_empty() || scale_factor <= 0.0 {
+        return true;
+    }
+    let local_x = (cursor_physical.0 - (win_physical.0 as f64)) / scale_factor;
+    let local_y = (cursor_physical.1 - (win_physical.1 as f64)) / scale_factor;
+    rects.iter().any(|r| {
+        r.width > 0.0
+            && r.height > 0.0
+            && local_x >= (r.x - MASCOT_HIT_PADDING)
+            && local_x <= (r.x + r.width + MASCOT_HIT_PADDING)
+            && local_y >= (r.y - MASCOT_HIT_PADDING)
+            && local_y <= (r.y + r.height + MASCOT_HIT_PADDING)
+    })
+}
+
+fn set_mascot_mode_hit_state(app: &AppHandle, is_mascot: bool) {
+    if let Ok(mut guard) = mascot_hit_state_mutex().lock() {
+        guard.is_mascot_mode = is_mascot;
+        if !is_mascot {
+            guard.last_ignored = Some(false);
+        }
+    }
+    if !is_mascot {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.set_ignore_cursor_events(false);
+        }
+    }
+}
+
+fn sync_mascot_cursor_passthrough(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    if !win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
+        return;
+    }
+
+    let (is_mascot, rects, last_ignored) = match mascot_hit_state_mutex().lock() {
+        Ok(guard) => (guard.is_mascot_mode, guard.rects.clone(), guard.last_ignored),
+        Err(_) => return,
+    };
+
+    if !is_mascot {
+        if last_ignored != Some(false) {
+            if win.set_ignore_cursor_events(false).is_ok() {
+                if let Ok(mut guard) = mascot_hit_state_mutex().lock() {
+                    guard.last_ignored = Some(false);
+                }
+            }
+        }
+        return;
+    }
+
+    let Ok(cursor_pos) = win.cursor_position() else {
+        return;
+    };
+    let Ok(win_pos) = win.inner_position().or_else(|_| win.outer_position()) else {
+        return;
+    };
+    let scale_factor = win.scale_factor().unwrap_or(1.0);
+    let in_rect = is_cursor_in_hit_rects(
+        (cursor_pos.x, cursor_pos.y),
+        (win_pos.x, win_pos.y),
+        scale_factor,
+        &rects,
+    );
+    let should_ignore = !in_rect;
+
+    if last_ignored != Some(should_ignore) {
+        if win.set_ignore_cursor_events(should_ignore).is_ok() {
+            if let Ok(mut guard) = mascot_hit_state_mutex().lock() {
+                guard.last_ignored = Some(should_ignore);
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn update_mascot_hit_rects(app: AppHandle, rects: Vec<HitRect>) -> Result<(), String> {
+    if let Ok(mut guard) = mascot_hit_state_mutex().lock() {
+        guard.rects = rects;
+    }
+    sync_mascot_cursor_passthrough(&app);
+    Ok(())
+}
+
+fn config_mutex() -> &'static Mutex<Option<GadgetConfig>> {
+    CONFIG_STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn last_mascot_pos_mutex() -> &'static Mutex<Option<(i32, i32)>> {
+    LAST_MASCOT_POS.get_or_init(|| Mutex::new(None))
+}
+
+fn set_last_mascot_pos(pos: (i32, i32)) {
+    if pos.0 > -10000 && pos.1 > -10000 {
+        if let Ok(mut guard) = last_mascot_pos_mutex().lock() {
+            *guard = Some(pos);
+        }
+    }
+}
+
+fn get_last_mascot_pos() -> Option<(i32, i32)> {
+    last_mascot_pos_mutex().lock().ok().and_then(|g| *g)
+}
+
+fn get_mascot_dimensions(scale_str: &str) -> (f64, f64, f64) {
+    match scale_str {
+        "large" => (775.0, 325.0, 1.25),
+        "small" => (496.0, 208.0, 0.8),
+        _ => (620.0, 260.0, 1.0), // "standard"
+    }
+}
+
+fn get_mascot_avatar_size(scale_str: &str) -> f64 {
+    match scale_str {
+        "large" => 145.0,
+        "small" => 93.0,
+        _ => 116.0,
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SessionStatus {
+    pub exists: bool,
+    pub visible: bool,
+    pub title: Option<String>,
+    pub url: Option<String>,
+}
+
+fn get_config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Path error: {}", e))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Create dir error: {}", e))?;
+    Ok(dir.join("gadget_config.json"))
+}
+
+fn get_avatar_cache_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Path error: {}", e))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Create dir error: {}", e))?;
+    Ok(dir.join("avatar_cache.txt"))
+}
+
+pub(crate) fn load_config_internal(app: &AppHandle) -> GadgetConfig {
+    if let Ok(mut guard) = config_mutex().lock() {
+        if let Some(cfg) = guard.as_ref() {
+            return cfg.clone();
+        }
+        if let Ok(path) = get_config_path(app) {
+            if let Ok(content) = fs::read_to_string(path) {
+                if let Ok(cfg) = serde_json::from_str::<GadgetConfig>(&content) {
+                    if let Some(pos) = cfg.mascot_pos {
+                        set_last_mascot_pos(pos);
+                    }
+                    *guard = Some(cfg.clone());
+                    return cfg;
+                }
+            }
+        }
+        let default_cfg = GadgetConfig::default();
+        *guard = Some(default_cfg.clone());
+        return default_cfg;
+    }
+    GadgetConfig::default()
+}
+
+fn normalize_config_for_save(config: &GadgetConfig) -> GadgetConfig {
+    let mut to_save = config.clone();
+    if let Some(pos) = to_save.mascot_pos {
+        if pos.0 > -10000 && pos.1 > -10000 {
+            set_last_mascot_pos(pos);
+        } else if let Some(last_pos) = get_last_mascot_pos() {
+            to_save.mascot_pos = Some(last_pos);
+        }
+    } else if let Some(last_pos) = get_last_mascot_pos() {
+        to_save.mascot_pos = Some(last_pos);
+    }
+    to_save
+}
+
+fn write_config_to_path_if_changed(
+    path: &std::path::Path,
+    prev: Option<&GadgetConfig>,
+    next: &GadgetConfig,
+) -> Result<bool, String> {
+    if let Some(prev_cfg) = prev {
+        if prev_cfg == next && path.exists() {
+            return Ok(false);
+        }
+    }
+    let content = serde_json::to_string_pretty(next).map_err(|e| e.to_string())?;
+    let tmp_path = path.with_extension("json.tmp");
+    if fs::write(&tmp_path, &content).is_ok() {
+        if fs::rename(&tmp_path, path).is_ok() {
+            return Ok(true);
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+    fs::write(path, content).map_err(|e| format!("Save config error: {}", e))?;
+    Ok(true)
+}
+
+fn save_config_internal(app: &AppHandle, config: &GadgetConfig) -> Result<(), String> {
+    let to_save = normalize_config_for_save(config);
+    if let Ok(mut guard) = config_mutex().lock() {
+        let path = get_config_path(app)?;
+        let prev = guard.as_ref();
+        let _ = write_config_to_path_if_changed(&path, prev, &to_save)?;
+        *guard = Some(to_save);
+        CONFIG_DIRTY.store(false, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+pub(crate) fn update_config_internal<F>(app: &AppHandle, updater: F) -> GadgetConfig
+where
+    F: FnOnce(&mut GadgetConfig),
+{
+    let mut cfg = load_config_internal(app);
+    updater(&mut cfg);
+    let _ = save_config_internal(app, &cfg);
+    cfg
+}
+
+fn update_config_memory_only<F>(app: &AppHandle, updater: F) -> GadgetConfig
+where
+    F: FnOnce(&mut GadgetConfig),
+{
+    let mut cfg = load_config_internal(app);
+    updater(&mut cfg);
+    let normalized = normalize_config_for_save(&cfg);
+    if let Ok(mut guard) = config_mutex().lock() {
+        *guard = Some(normalized.clone());
+    }
+    normalized
+}
+
+fn flush_config_to_disk(app: &AppHandle) {
+    if !CONFIG_DIRTY.load(Ordering::SeqCst) {
+        return;
+    }
+    let snapshot = if let Ok(guard) = config_mutex().lock() {
+        guard.clone()
+    } else {
+        None
+    };
+    if let Some(cfg) = snapshot {
+        if let Ok(path) = get_config_path(app) {
+            if write_config_to_path_if_changed(&path, None, &cfg).is_ok() {
+                CONFIG_DIRTY.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn schedule_debounced_config_update<F>(app: &AppHandle, updater: F)
+where
+    F: FnOnce(&mut GadgetConfig),
+{
+    let mut cfg = load_config_internal(app);
+    let before = cfg.clone();
+    updater(&mut cfg);
+    let normalized = normalize_config_for_save(&cfg);
+    if before == normalized {
+        return;
+    }
+    if let Ok(mut guard) = config_mutex().lock() {
+        *guard = Some(normalized);
+    }
+    CONFIG_DIRTY.store(true, Ordering::SeqCst);
+    let gen = CONFIG_SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if CONFIG_SAVE_GENERATION.load(Ordering::SeqCst) == gen {
+            flush_config_to_disk(&app_clone);
+        }
+    });
+}
+
+fn has_usage_limit_changed(prev: Option<&UsageLimitInfo>, next: &UsageLimitInfo) -> bool {
+    match prev {
+        None => true,
+        Some(p) => {
+            p.used_percent != next.used_percent
+                || p.remaining_percent != next.remaining_percent
+                || p.reset_text != next.reset_text
+                || p.plan_name != next.plan_name
+        }
+    }
+}
+
+fn is_domain_or_sub(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{}", domain))
+}
+
+fn is_session_allowed_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    // Phase 1: 根拠ベースで最小構成から開始し、2FA・パスキー等ログイン遷移で観測したホストのみ追加する
+    is_domain_or_sub(&h, "gemini.google.com")
+        || h == "accounts.google.com"
+}
+
+fn should_open_session_url_externally(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "http" | "https" => match url.host_str() {
+            Some(host) => !is_session_allowed_host(host),
+            None => false,
+        },
+        "mailto" | "tel" => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionNavigationAction {
+    AllowInWebview,
+    OpenExternallyAndBlock,
+}
+
+fn is_likely_auth_or_sso_redirect_url(url: &tauri::Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    if path.contains("/aymh/")
+        || path.contains("/redirect-cycle")
+        || path.contains("/oauth")
+        || path.contains("/oidc")
+        || path.contains("/sso")
+        || path.contains("/saml")
+        || path.contains("/auth/")
+        || path.contains("/checkpoint/")
+        || path.starts_with("/login")
+        || path.starts_with("/signin")
+    {
+        return true;
+    }
+
+    if let Some(host) = url.host_str() {
+        let h = host.to_ascii_lowercase();
+        if h.starts_with("auth.")
+            || h.starts_with("login.")
+            || h.starts_with("sso.")
+            || h.starts_with("accounts.")
+            || h.starts_with("accountscenter.")
+            || h.starts_with("id.")
+        {
+            return true;
+        }
+    }
+
+    if let Some(query) = url.query() {
+        let q = query.to_ascii_lowercase();
+        if q.contains("redirect_uri=")
+            || q.contains("client_id=")
+            || q.contains("response_type=")
+            || q.contains("code_challenge=")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn decide_session_navigation_action(
+    url: &tauri::Url,
+    is_session_visible: bool,
+) -> SessionNavigationAction {
+    if !should_open_session_url_externally(url) {
+        return SessionNavigationAction::AllowInWebview;
+    }
+    // 非表示中の自動リダイレクト（起動時 SSO 等）で外部ブラウザが勝手起動するのを構造的に防止
+    if !is_session_visible {
+        return SessionNavigationAction::AllowInWebview;
+    }
+    // 将来別の SSO / 認証リダイレクトドメインが挟まっても誤爆させない
+    if is_likely_auth_or_sso_redirect_url(url) {
+        return SessionNavigationAction::AllowInWebview;
+    }
+    SessionNavigationAction::OpenExternallyAndBlock
+}
+
+fn spawn_open_external_url(app: &AppHandle, event_name: &str, url_str: &str) {
+    let h = app.clone();
+    let ev = event_name.to_string();
+    let u = url_str.to_string();
+    tauri::async_runtime::spawn(async move {
+        let res = h.opener().open_url(&u, None::<&str>);
+        append_recovery_log(&h, &ev, &format!("url={}, open_res={:?}", u, res));
+    });
+}
+
+const SESSION_DEFAULT_WIDTH: f64 = 1024.0;
+const SESSION_DEFAULT_HEIGHT: f64 = 768.0;
+const SESSION_MIN_WIDTH: f64 = 480.0;
+const SESSION_MIN_HEIGHT: f64 = 420.0;
+
+fn clamp_session_logical_size(
+    desired_w: f64,
+    desired_h: f64,
+    monitor_phys_w: u32,
+    monitor_phys_h: u32,
+    monitor_scale: f64,
+) -> (f64, f64) {
+    let scale = if monitor_scale.is_finite() && monitor_scale > 0.0 {
+        monitor_scale
+    } else {
+        1.0
+    };
+    let mon_logical_w = ((monitor_phys_w as f64) / scale).max(320.0);
+    let mon_logical_h = ((monitor_phys_h as f64) / scale).max(320.0);
+
+    let max_w = (mon_logical_w * 0.90).min(mon_logical_w).max(320.0);
+    let max_h = (mon_logical_h * 0.85).min(mon_logical_h).max(320.0);
+    let min_w = SESSION_MIN_WIDTH.min(max_w);
+    let min_h = SESSION_MIN_HEIGHT.min(max_h);
+
+    let w = if desired_w.is_finite() && desired_w > 0.0 {
+        desired_w
+    } else {
+        SESSION_DEFAULT_WIDTH
+    };
+    let h = if desired_h.is_finite() && desired_h > 0.0 {
+        desired_h
+    } else {
+        SESSION_DEFAULT_HEIGHT
+    };
+
+    (w.clamp(min_w, max_w).round(), h.clamp(min_h, max_h).round())
+}
+
+fn apply_session_window_bounds(session: &WebviewWindow, config: &GadgetConfig) {
+    let (desired_w, desired_h) = config
+        .session_size
+        .unwrap_or((SESSION_DEFAULT_WIDTH, SESSION_DEFAULT_HEIGHT));
+
+    let target_monitor = config
+        .session_pos
+        .and_then(|(px, py)| get_nearest_monitor(session, px, py))
+        .or_else(|| session.primary_monitor().ok().flatten())
+        .or_else(|| session.current_monitor().ok().flatten());
+
+    let Some(monitor) = target_monitor else {
+        let _ = session.set_size(LogicalSize::new(
+            desired_w.clamp(SESSION_MIN_WIDTH, 1600.0),
+            desired_h.clamp(SESSION_MIN_HEIGHT, 1000.0),
+        ));
+        return;
+    };
+
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let mon_scale = monitor.scale_factor();
+    let (clamped_w, clamped_h) = clamp_session_logical_size(
+        desired_w,
+        desired_h,
+        mon_size.width,
+        mon_size.height,
+        mon_scale,
+    );
+    let phys_w = (clamped_w * mon_scale).round().max(320.0) as u32;
+    let phys_h = (clamped_h * mon_scale).round().max(320.0) as u32;
+    let target_phys_size = tauri::PhysicalSize::new(phys_w, phys_h);
+
+    // 1. 先に配置先モニタへ移動（初回はモニタ中央へ配置）
+    if let Some(pos) = config.session_pos {
+        clamp_window_to_monitor(session, Some(pos), Some(target_phys_size));
+    } else {
+        let cx = mon_pos.x + ((mon_size.width as i32 - phys_w as i32) / 2).max(12);
+        let cy = mon_pos.y + ((mon_size.height as i32 - phys_h as i32 - 36) / 2).max(12);
+        clamp_window_to_monitor(session, Some((cx, cy)), Some(target_phys_size));
+    }
+
+    // 2. 配置先モニタ確定後に物理サイズを明示適用し、異種DPI間のサイズ膨張を防ぐ (Issue #78)
+    let _ = session.set_size(target_phys_size);
+}
+
+/// セッション画面（WebView2）へ渡す Chromium 起動引数（常時適用・Issue #92）。
+///
+/// `additional_browser_args` を指定すると wry 既定の `--disable-features=...` が
+/// 置き換わるため、ミニメニュー・SmartScreen 抑止の既定フラグも明示的に併記する。
+const SESSION_WEBVIEW_BROWSER_ARGS: &[&str] = &[
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+];
+
+fn session_webview_browser_args() -> String {
+    SESSION_WEBVIEW_BROWSER_ARGS.join(" ")
+}
+
+pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("session") {
+        return Ok(win);
+    }
+
+    let url = SESSION_URL
+        .parse::<tauri::Url>()
+        .map_err(|e| format!("URL parse error: {}", e))?;
+
+    let config = load_config_internal(app);
+    let (init_w, init_h) = config.session_size.unwrap_or((1024.0, 768.0));
+
+    let app_for_nav = app.clone();
+    let app_for_new_window = app.clone();
+    let app_for_title = app.clone();
+
+    let mut builder = WebviewWindowBuilder::new(app, "session", WebviewUrl::External(url))
+        .title("Gemini - Session")
+        .inner_size(init_w, init_h)
+        .visible(false)
+        // WebView2 標準の HTML5 ドラッグ＆ドロップ（チャット入力欄への画像ドロップ等）を有効化するため
+        // Tauri 側のネイティブ D&D フックを無効化する
+        .disable_drag_drop_handler()
+        .on_navigation(move |url| {
+            let is_visible = app_for_nav
+                .get_webview_window("session")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if decide_session_navigation_action(&url, is_visible)
+                == SessionNavigationAction::OpenExternallyAndBlock
+            {
+                spawn_open_external_url(&app_for_nav, "session_on_navigation", url.as_str());
+                return false;
+            }
+            true
+        })
+        .on_new_window(move |url, _features| {
+            if should_open_session_url_externally(&url) {
+                spawn_open_external_url(
+                    &app_for_new_window,
+                    "session_on_new_window",
+                    url.as_str(),
+                );
+                return tauri::webview::NewWindowResponse::Deny;
+            }
+            tauri::webview::NewWindowResponse::Allow
+        })
+        .on_document_title_changed(move |_win, title| {
+            if let Some(raw_url) = title.strip_prefix("__GEMINI_OPEN_URL__:") {
+                if let Ok(parsed) = tauri::Url::parse(raw_url) {
+                    if should_open_session_url_externally(&parsed) {
+                        spawn_open_external_url(
+                            &app_for_title,
+                            "session_title_open_url",
+                            parsed.as_str(),
+                        );
+                    }
+                }
+                return;
+            }
+            if let Ok(mut t) = doc_title_store().lock() {
+                *t = title;
+            }
+        });
+
+    // アプリ専用データディレクトリで Cookie / ログインセッションを永続化
+    if let Ok(data_dir) = app.path().app_local_data_dir() {
+        let session_data_dir = data_dir.join("webview2_session");
+        builder = builder.data_directory(session_data_dir);
+    }
+
+    // 非表示／背面時でも送信処理やタイマーが滞留しないよう
+    // WebView2（Chromium）のバックグラウンドスロットリングを常時無効化 (Issue #92)
+    let browser_args = session_webview_browser_args();
+    builder = builder.additional_browser_args(&browser_args);
+
+    // Google OAuth 対策の最新 Chrome / Edge User-Agent
+    builder = builder.user_agent(USER_AGENT);
+
+    // ページロード毎に session_bridge.js を初期化スクリプトとして注入
+    builder = builder.initialization_script(SESSION_BRIDGE_JS);
+
+    let window = builder
+        .build()
+        .map_err(|e| format!("Failed to build session window: {}", e))?;
+
+    let _ = window.set_icon(tauri::include_image!("icons/128x128.png"));
+
+    // 配置先モニタ基準でサイズ・座標を安全に復元（初回は中央配置、異種DPI膨張防止）(Issue #78)
+    apply_session_window_bounds(&window, &config);
+
+    // セッション画面のフォーカス・表示状態とマスコットを完全同期
+    // 「Session画面が表にいないときはマスコット表示、Session画面が表にいるときはマスコット非表示」
+    let handle_for_session = app.clone();
+    window.on_window_event(move |event| {
+        match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                let h = handle_for_session.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = hide_session(h).await;
+                });
+            }
+            tauri::WindowEvent::Moved(pos) => {
+                let h = handle_for_session.clone();
+                let x = pos.x;
+                let y = pos.y;
+                if x < -10000 || y < -10000 {
+                    return;
+                }
+                tauri::async_runtime::spawn(async move {
+                    if let Some(s) = h.get_webview_window("session") {
+                        if !s.is_minimized().unwrap_or(false)
+                            && !s.is_maximized().unwrap_or(false)
+                            && s.is_visible().unwrap_or(false)
+                        {
+                            schedule_debounced_config_update(&h, |config| {
+                                config.session_pos = Some((x, y));
+                            });
+                        }
+                    }
+                });
+            }
+            tauri::WindowEvent::Resized(size) => {
+                // Windows で最小化された場合、内部サイズが 0x0 になる
+                if size.width == 0 && size.height == 0 {
+                    let h = handle_for_session.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = hide_session(h).await;
+                    });
+                } else {
+                    let h = handle_for_session.clone();
+                    let w_raw = size.width;
+                    let h_raw = size.height;
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(s) = h.get_webview_window("session") {
+                            if !s.is_minimized().unwrap_or(false)
+                                && !s.is_maximized().unwrap_or(false)
+                                && s.is_visible().unwrap_or(false)
+                            {
+                                let scale = s.scale_factor().unwrap_or(1.0);
+                                let w = w_raw as f64 / scale;
+                                let h_val = h_raw as f64 / scale;
+                                if w >= 250.0 && h_val >= 250.0 {
+                                    schedule_debounced_config_update(&h, |config| {
+                                        config.session_size = Some((w, h_val));
+                                    });
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            tauri::WindowEvent::Focused(true) => {
+                // セッション画面が表に出た（フォーカス獲得）: 実際に可視状態の場合のみマスコットへ通知
+                let h = handle_for_session.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(s) = h.get_webview_window("session") {
+                        if !s.is_visible().unwrap_or(false) || s.is_minimized().unwrap_or(false) {
+                            return;
+                        }
+                        let _ = s.eval("window.__GEMINI_SESSION_VISIBLE__ = true;");
+                    }
+                    if let Some(main_win) = h.get_webview_window("main") {
+                        let _ = main_win.emit("clear-unread", ());
+                        let _ = main_win.emit("session-visibility-changed", true);
+                        if main_win.is_visible().unwrap_or(false) && !main_win.is_minimized().unwrap_or(false) {
+                            if let Ok(pos) = main_win.outer_position() {
+                                if pos.x > -10000 && pos.y > -10000 {
+                                    set_last_mascot_pos((pos.x, pos.y));
+                                    update_config_internal(&h, |cfg| {
+                                        if cfg.size_mode == "mascot" {
+                                            cfg.mascot_pos = Some((pos.x, pos.y));
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        let _ = main_win.hide();
+                    }
+                });
+            }
+            tauri::WindowEvent::Focused(false) => {
+                // セッション画面が裏に回った / 最小化された / 他アプリへフォーカスが移動した
+                // ダイアログ表示等の一時的なフォーカス変動を考慮し、100ms 後に状態を確定してマスコットを表示
+                let h = handle_for_session.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                    if let Some(s) = h.get_webview_window("session") {
+                        let is_focused = s.is_focused().unwrap_or(false);
+                        let is_minimized = s.is_minimized().unwrap_or(false);
+                        let is_visible = s.is_visible().unwrap_or(false);
+                        if !is_focused || is_minimized || !is_visible {
+                            if let Some(main_win) = h.get_webview_window("main") {
+                                if !main_win.is_visible().unwrap_or(false) {
+                                    restore_mascot_window(&h, false).await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    });
+
+    Ok(window)
+}
+
+fn parse_bridge_payload(val: serde_json::Value) -> Result<serde_json::Value, String> {
+    if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        Ok(val.get("data").cloned().unwrap_or(serde_json::Value::Null))
+    } else {
+        let err_msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown script error");
+        Err(err_msg.to_string())
+    }
+}
+
+pub(crate) async fn run_bridge_action(
+    session: &WebviewWindow,
+    action: &str,
+    args: &serde_json::Value,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let _lock = acquire_bridge_lock().await;
+
+    // ブリッジスクリプトが未ロードなら念のため注入
+    let ensure_js = format!(
+        "if (!window.__GEMINI_BRIDGE__) {{ {} }}",
+        SESSION_BRIDGE_JS
+    );
+    let _ = session.eval(&ensure_js);
+
+    let nonce = format!(
+        "{}_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+
+    let exec_js = format!(
+        "window.__GEMINI_BRIDGE__.executeAction('{}', {}, '{}');",
+        action,
+        args.to_string(),
+        nonce
+    );
+
+    session
+        .eval(&exec_js)
+        .map_err(|e| format!("Session eval failed: {}", e))?;
+
+    let timeout = Duration::from_millis(timeout_ms);
+    let interval = Duration::from_millis(25);
+    let start = Instant::now();
+
+    let res_prefix = format!("__GEMINI_RES__:{}:", nonce);
+    let ready_prefix = format!("__GEMINI_CHUNK_READY__:{}:", nonce);
+
+    while start.elapsed() < timeout {
+        tokio::time::sleep(interval).await;
+        if let Some(title) = get_latest_doc_title() {
+            // ケース1: 1チャンクで即座に完了
+            if let Some(encoded) = title.strip_prefix(&res_prefix) {
+                let decoded = urlencoding::decode(encoded)
+                    .map_err(|e| format!("Decode error: {}", e))?;
+                let val: serde_json::Value = serde_json::from_str(&decoded)
+                    .map_err(|e| format!("JSON parse error: {}", e))?;
+                let _ = session.eval(&format!("window.__GEMINI_BRIDGE__.cleanup('{}');", nonce));
+                return parse_bridge_payload(val);
+            }
+
+            // ケース2: チャンク分割ハンドシェイク Pull（アバター動画 Base64 等の大容量通信）
+            if let Some(total_str) = title.strip_prefix(&ready_prefix) {
+                let total_chunks: usize = total_str
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("Parse total chunks error: {}", e))?;
+                let mut full_encoded = String::new();
+
+                for idx in 0..total_chunks {
+                    let req_js = format!("window.__GEMINI_BRIDGE__.serveChunk('{}', {});", nonce, idx);
+                    session
+                        .eval(&req_js)
+                        .map_err(|e| format!("Eval chunk request failed: {}", e))?;
+
+                    let chunk_prefix = format!("__GEMINI_CHUNK__:{}:{}:", nonce, idx);
+                    let chunk_start = Instant::now();
+                    let mut got_chunk = false;
+
+                    while chunk_start.elapsed() < Duration::from_millis(4000) {
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                        if let Some(t) = get_latest_doc_title() {
+                            if let Some(chunk_data) = t.strip_prefix(&chunk_prefix) {
+                                if chunk_data == "ERROR_NO_DATA" {
+                                    return Err("Chunk server error: no data".to_string());
+                                }
+                                full_encoded.push_str(chunk_data);
+                                got_chunk = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if !got_chunk {
+                        return Err(format!(
+                            "Timed out waiting for chunk {} of {}",
+                            idx + 1,
+                            total_chunks
+                        ));
+                    }
+                }
+
+                let decoded = urlencoding::decode(&full_encoded)
+                    .map_err(|e| format!("Full decode error: {}", e))?;
+                let val: serde_json::Value = serde_json::from_str(&decoded)
+                    .map_err(|e| format!("Full JSON parse error: {}", e))?;
+                let _ = session.eval(&format!("window.__GEMINI_BRIDGE__.cleanup('{}');", nonce));
+                return parse_bridge_payload(val);
+            }
+        }
+    }
+
+    Err(format!(
+        "Action '{}' timed out after {}ms waiting for bridge response",
+        action, timeout_ms
+    ))
+}
+
+// ==========================================
+// Tauri コマンド群
+// ==========================================
+
+fn is_portable_mode() -> bool {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if exe_dir.join("portable").exists()
+                || exe_dir.join("portable.txt").exists()
+                || exe_dir.join(".portable").exists()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn get_writable_avatar_dir(app: &AppHandle) -> PathBuf {
+    // 1. ポータブルモード指定時 (exeと同階層に portable マーカーが存在する場合)
+    if is_portable_mode() {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                return exe_dir.join("avatars");
+            }
+        }
+    }
+
+    // 2. 通常動作: OS ユーザー永続データ領域 (%LOCALAPPDATA%\works.mowthow.gemini.gadgets\avatars)
+    //    インストーラによるアンインストール・アップデートでも永続保持される
+    if let Ok(local_dir) = app.path().app_local_data_dir() {
+        return local_dir.join("avatars");
+    }
+
+    // 3. 開発環境フォールバック: src-tauri/assets/avatars
+    let manifest_avatars = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("avatars");
+    if manifest_avatars.exists() {
+        return manifest_avatars;
+    }
+
+    PathBuf::from("avatars")
+}
+
+// インストール先・配布先への初期設定ファイル（setting.json / quotes.json）の自動シード配置
+fn ensure_avatar_seeds(app: &AppHandle) {
+    let base_dir = get_writable_avatar_dir(app);
+    let _ = fs::create_dir_all(&base_dir);
+
+    // avatars/setting.json
+    let setting_path = base_dir.join("setting.json");
+    if !setting_path.exists() {
+        let _ = fs::write(&setting_path, EMBEDDED_SETTING_JSON);
+    }
+
+    // avatars/plugin/quotes.json
+    let plugin_dir = base_dir.join("plugin");
+    let _ = fs::create_dir_all(&plugin_dir);
+    let quotes_path = plugin_dir.join("quotes.json");
+    if !quotes_path.exists() {
+        let _ = fs::write(&quotes_path, EMBEDDED_QUOTES_JSON);
+    }
+}
+
+fn collect_avatar_dirs(app: &AppHandle) -> Vec<PathBuf> {
+    let mut avatar_dirs: Vec<PathBuf> = Vec::new();
+
+    // 1. 最優先: 書き込み可能アバターディレクトリ (%LOCALAPPDATA%、またはポータブル時は exe 同階層)
+    let writable = get_writable_avatar_dir(app);
+    if writable.exists() && !avatar_dirs.contains(&writable) {
+        avatar_dirs.push(writable.clone());
+    }
+
+    // 2. 実行ファイルと同じ階層の avatars フォルダ (通常モード時でも exe 隣に動画等がある場合の探索)
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let exe_avatars = exe_dir.join("avatars");
+            if exe_avatars.exists() && !avatar_dirs.contains(&exe_avatars) {
+                avatar_dirs.push(exe_avatars);
+            }
+        }
+    }
+
+    // 3. resource_dir (NSIS インストーラ同梱リソース)
+    if let Ok(res_dir) = app.path().resource_dir() {
+        let r1 = res_dir.join("assets").join("avatars");
+        if r1.exists() && !avatar_dirs.contains(&r1) {
+            avatar_dirs.push(r1);
+        }
+        let r2 = res_dir.join("avatars");
+        if r2.exists() && !avatar_dirs.contains(&r2) {
+            avatar_dirs.push(r2);
+        }
+    }
+
+    // 4. プロジェクト内の src-tauri/assets/avatars (開発用フォールバック)
+    let manifest_avatars = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("avatars");
+    if manifest_avatars.exists() && !avatar_dirs.contains(&manifest_avatars) {
+        avatar_dirs.push(manifest_avatars);
+    }
+
+    if !avatar_dirs.contains(&writable) {
+        avatar_dirs.insert(0, writable);
+    }
+
+    avatar_dirs
+}
+
+fn load_plugin_configs_internal(app: &AppHandle) -> PluginConfigsPayload {
+    let avatar_dirs = collect_avatar_dirs(app);
+    let mut setting_val: serde_json::Value =
+        serde_json::from_str(EMBEDDED_SETTING_JSON).unwrap_or_else(|_| serde_json::json!({}));
+    let mut quotes_val: serde_json::Value =
+        serde_json::from_str(EMBEDDED_QUOTES_JSON).unwrap_or_else(|_| serde_json::json!({}));
+
+    let plugin_dir_opt = avatar_dirs
+        .iter()
+        .map(|d| d.join("plugin"))
+        .find(|p| p.exists() && p.is_dir());
+
+    // setting.json の探索 (avatars/setting.json -> plugin/setting.json -> プロジェクトルート/setting.json)
+    let mut setting_candidates: Vec<PathBuf> = Vec::new();
+    for d in &avatar_dirs {
+        setting_candidates.push(d.join("setting.json"));
+    }
+    if let Some(ref pdir) = plugin_dir_opt {
+        setting_candidates.push(pdir.join("setting.json"));
+    }
+    if let Some(proj_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
+        setting_candidates.push(proj_root.join("setting.json"));
+    }
+
+    for sp in setting_candidates {
+        if sp.exists() {
+            if let Ok(txt) = fs::read_to_string(&sp) {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    setting_val = parsed;
+                    break;
+                }
+            }
+        }
+    }
+
+    // quotes.json の探索
+    if let Some(ref pdir) = plugin_dir_opt {
+        let quotes_path = pdir.join("quotes.json");
+        if quotes_path.exists() {
+            if let Ok(txt) = fs::read_to_string(&quotes_path) {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    quotes_val = parsed;
+                }
+            }
+        }
+    }
+
+    PluginConfigsPayload {
+        setting: setting_val,
+        quotes: quotes_val,
+    }
+}
+
+#[tauri::command]
+fn get_plugin_configs(app: AppHandle) -> Result<PluginConfigsPayload, String> {
+    Ok(load_plugin_configs_internal(&app))
+}
+
+fn write_plugin_configs_to_dir(
+    target_dir: &std::path::Path,
+    setting: &serde_json::Value,
+    quotes: &serde_json::Value,
+) -> Result<(), String> {
+    let _ = fs::create_dir_all(target_dir);
+    let setting_path = target_dir.join("setting.json");
+    let setting_str = serde_json::to_string_pretty(setting)
+        .map_err(|e| format!("Failed to serialize setting: {}", e))?;
+    fs::write(&setting_path, setting_str)
+        .map_err(|e| format!("Failed to write setting.json: {}", e))?;
+
+    let plugin_dir = target_dir.join("plugin");
+    let _ = fs::create_dir_all(&plugin_dir);
+    let quotes_path = plugin_dir.join("quotes.json");
+    let quotes_str = serde_json::to_string_pretty(quotes)
+        .map_err(|e| format!("Failed to serialize quotes: {}", e))?;
+    fs::write(&quotes_path, quotes_str)
+        .map_err(|e| format!("Failed to write quotes.json: {}", e))?;
+
+    Ok(())
+}
+
+#[tauri::command]
+fn save_plugin_configs(
+    app: AppHandle,
+    setting: serde_json::Value,
+    quotes: serde_json::Value,
+) -> Result<bool, String> {
+    let target_dir = get_writable_avatar_dir(&app);
+    write_plugin_configs_to_dir(&target_dir, &setting, &quotes)?;
+
+    // main ウィンドウ・settings ウィンドウへ設定更新イベントを発行
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("settings-updated", ());
+    }
+    if let Some(settings_win) = app.get_webview_window("settings") {
+        let _ = settings_win.emit("settings-updated", ());
+    }
+
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_live_quotes(app: AppHandle) -> Result<serde_json::Value, String> {
+    let default_val = serde_json::json!({
+        "items": [],
+        "updated_at": "",
+        "last_wake_at": 0,
+        "daily_wake_date": "",
+        "daily_wake_count": 0,
+        "recent_shown": []
+    });
+
+    let writable_path = get_writable_avatar_dir(&app).join("plugin").join("live_quotes.json");
+    if writable_path.exists() {
+        if let Ok(txt) = fs::read_to_string(&writable_path) {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&txt) {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    for dir in collect_avatar_dirs(&app) {
+        let candidate = dir.join("plugin").join("live_quotes.json");
+        if candidate.exists() {
+            if let Ok(txt) = fs::read_to_string(&candidate) {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+
+    Ok(default_val)
+}
+
+#[tauri::command]
+fn save_live_quotes(app: AppHandle, payload: serde_json::Value) -> Result<bool, String> {
+    let plugin_dir = get_writable_avatar_dir(&app).join("plugin");
+    let _ = fs::create_dir_all(&plugin_dir);
+    let live_quotes_path = plugin_dir.join("live_quotes.json");
+    let content = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize live_quotes: {}", e))?;
+    fs::write(&live_quotes_path, content)
+        .map_err(|e| format!("Failed to write live_quotes.json: {}", e))?;
+    Ok(true)
+}
+
+fn extract_latest_assistant_text(messages_val: &serde_json::Value) -> Option<String> {
+    let arr = messages_val.as_array()?;
+    for item in arr.iter().rev() {
+        if item.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+            if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                return Some(txt.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_url_for_compare(u: &str) -> String {
+    let base = u.trim().split('?').next().unwrap_or("").split('#').next().unwrap_or("");
+    base.trim_end_matches('/').to_lowercase()
+}
+
+pub fn is_same_chat_url(before_url: &str, after_url: &str) -> bool {
+    let b = normalize_url_for_compare(before_url);
+    let a = normalize_url_for_compare(after_url);
+    !b.is_empty() && b == a
+}
+
+async fn wait_for_chat_ready(
+    session: &WebviewWindow,
+    expected_url: Option<&str>,
+    timeout_ms: u64,
+    did_navigate: bool,
+) -> Result<bool, String> {
+    let start = Instant::now();
+    let timeout = Duration::from_millis(timeout_ms);
+
+    if did_navigate {
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+    } else {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    while start.elapsed() < timeout {
+        let check_res = run_bridge_action(
+            session,
+            "check_chat_ready",
+            &serde_json::json!({ "expectedUrl": expected_url }),
+            1500,
+        )
+        .await;
+
+        match check_res {
+            Ok(val) => {
+                let ready = val.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+                let url_matched = val.get("urlMatched").and_then(|v| v.as_bool()).unwrap_or(false);
+                
+                if ready && url_matched {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    return Ok(true);
+                }
+            }
+            Err(_) => {}
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let err_msg = format!("Timed out waiting for chat ready (expected: {:?})", expected_url);
+    Err(err_msg)
+}
+
+#[tauri::command]
+async fn send_live_quotes_wake(
+    app: AppHandle,
+    text: String,
+    chat_url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if mcp_server::has_pending_job() {
+        return Err("MCP job is pending; live quotes wake skipped".to_string());
+    }
+    let session = ensure_session_window(&app)?;
+    if let Some(ref url_str) = chat_url {
+        let trimmed = url_str.trim();
+        if trimmed.starts_with("https://") {
+            let current_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+            let norm_cur = normalize_url_for_compare(&current_url);
+            let norm_target = normalize_url_for_compare(trimmed);
+            if norm_cur != norm_target {
+                if let Ok(parsed_url) = trimmed.parse::<tauri::Url>() {
+                    let _ = session.navigate(parsed_url);
+                    wait_for_chat_ready(&session, Some(trimmed), 15000, true).await?;
+                } else {
+                    return Err(format!("Invalid custom_chat_url: {}", trimmed));
+                }
+            } else {
+                wait_for_chat_ready(&session, Some(trimmed), 5000, false).await?;
+            }
+        }
+    } else {
+    }
+
+    // 送信直前の最新アシスタントメッセージ（過去ログベースライン）を取得
+    let pre_msgs = run_bridge_action(
+        &session,
+        "get_messages",
+        &serde_json::json!({ "limit": 5 }),
+        3000,
+    )
+    .await
+    .ok();
+    let pre_wake_assistant = pre_msgs.as_ref().and_then(extract_latest_assistant_text);
+
+    let send_res = run_bridge_action(
+        &session,
+        "send_message",
+        &serde_json::json!({ "text": text }),
+        8000,
+    )
+    .await?;
+
+    Ok(serde_json::json!({
+        "sendResult": send_res,
+        "preWakeAssistant": pre_wake_assistant
+    }))
+}
+
+#[tauri::command]
+async fn navigate_session(app: AppHandle, url: String) -> Result<serde_json::Value, String> {
+    let session = ensure_session_window(&app)?;
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::json!({ "ok": false }));
+    }
+    let current_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+    let norm_cur = normalize_url_for_compare(&current_url);
+    let norm_target = normalize_url_for_compare(trimmed);
+    if norm_cur != norm_target {
+        if let Ok(parsed_url) = trimmed.parse::<tauri::Url>() {
+            let _ = session.navigate(parsed_url);
+            let _ = wait_for_chat_ready(&session, Some(trimmed), 15000, true).await;
+        } else {
+            return Err(format!("Invalid URL: {}", trimmed));
+        }
+    } else {
+        let _ = wait_for_chat_ready(&session, Some(trimmed), 5000, false).await;
+    }
+
+    let post_msgs = run_bridge_action(
+        &session,
+        "get_messages",
+        &serde_json::json!({ "limit": 5 }),
+        3000,
+    )
+    .await
+    .ok();
+    let latest_assistant = post_msgs.as_ref().and_then(extract_latest_assistant_text);
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "latestAssistant": latest_assistant
+    }))
+}
+
+#[tauri::command]
+fn open_avatar_dir(app: AppHandle, target: String) -> Result<bool, String> {
+    ensure_avatar_seeds(&app);
+    let base_dir = get_writable_avatar_dir(&app);
+    let dir_to_open = if target == "plugin" {
+        base_dir.join("plugin")
+    } else if target == "lipsync" {
+        base_dir.join("lipsync")
+    } else {
+        base_dir
+    };
+
+    let _ = fs::create_dir_all(&dir_to_open);
+
+    #[cfg(target_os = "windows")]
+    {
+        let path_str = dir_to_open.to_string_lossy().to_string();
+        std::process::Command::new("explorer")
+            .arg(path_str)
+            .spawn()
+            .map_err(|e| format!("Failed to open explorer: {}", e))?;
+    }
+
+    Ok(true)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LipsyncStatus {
+    pub has_close: bool,
+    pub has_small: bool,
+    pub has_mid: bool,
+    pub has_open: bool,
+    pub has_blink: bool,
+    pub has_eye_half: bool,
+    pub has_eye_close: bool,
+    pub has_mouth_small: bool,
+    pub has_mouth_mid: bool,
+    pub has_mouth_open: bool,
+    pub ready_mode: String, // "parts", "4step", "2step", or "incomplete"
+}
+
+fn validate_lipsync_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Filename is empty".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err("Invalid filename path characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.ends_with(".png") || lower.len() <= 4 {
+        return Err("Filename must end with .png".to_string());
+    }
+    let stem = &lower[..lower.len() - 4];
+    if !stem
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Filename contains unsupported characters".to_string());
+    }
+    Ok(lower)
+}
+
+fn decode_png_data_url(data_url: &str) -> Result<Vec<u8>, String> {
+    const PREFIX: &str = "data:image/png;base64,";
+    let trimmed = data_url.trim();
+    let b64 = trimmed
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| "Data URL must start with data:image/png;base64,".to_string())?;
+    let bytes = BASE64_STANDARD
+        .decode(b64)
+        .map_err(|e| format!("Failed to decode base64 PNG: {}", e))?;
+    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("Decoded payload is not a valid PNG image".to_string());
+    }
+    Ok(bytes)
+}
+
+fn determine_lipsync_ready_mode(
+    has_close: bool,
+    has_small: bool,
+    has_mid: bool,
+    has_open: bool,
+    has_mouth_small: bool,
+    has_mouth_mid: bool,
+    has_mouth_open: bool,
+    has_eye_half: bool,
+    has_eye_close: bool,
+) -> String {
+    let has_mouth_parts = has_mouth_open || has_mouth_mid || has_mouth_small;
+    let has_eye_parts = has_eye_close || has_eye_half;
+    if has_close && (has_mouth_parts || has_eye_parts) {
+        "parts".to_string()
+    } else if has_close && has_small && has_mid && has_open {
+        "4step".to_string()
+    } else if has_close && has_open {
+        "2step".to_string()
+    } else {
+        "incomplete".to_string()
+    }
+}
+
+fn inspect_lipsync_dir(dir: &std::path::Path) -> LipsyncStatus {
+    let exists_any = |names: &[&str]| names.iter().any(|n| dir.join(n).is_file());
+    let has_close = exists_any(&["close.png", "speak_close.png"]);
+    let has_small = exists_any(&["small.png", "speak_small.png"]);
+    let has_mid = exists_any(&["mid.png", "speak_mid.png"]);
+    let has_open = exists_any(&["open.png", "speak_open.png"]);
+    let has_blink = exists_any(&["blink.png"]);
+    let has_eye_half = exists_any(&["eye_half.png"]);
+    let has_eye_close = exists_any(&["eye_close.png"]);
+    let has_mouth_small = exists_any(&["mouth_small.png"]);
+    let has_mouth_mid = exists_any(&["mouth_mid.png", "mouth_half.png"]);
+    let has_mouth_open = exists_any(&["mouth_open.png"]);
+
+    let ready_mode = determine_lipsync_ready_mode(
+        has_close,
+        has_small,
+        has_mid,
+        has_open,
+        has_mouth_small,
+        has_mouth_mid,
+        has_mouth_open,
+        has_eye_half,
+        has_eye_close,
+    );
+
+    LipsyncStatus {
+        has_close,
+        has_small,
+        has_mid,
+        has_open,
+        has_blink,
+        has_eye_half,
+        has_eye_close,
+        has_mouth_small,
+        has_mouth_mid,
+        has_mouth_open,
+        ready_mode,
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LipsyncPack {
+    pub ready_mode: String, // "parts", "4step", "2step", or "incomplete"
+    pub close: Option<String>,
+    pub small: Option<String>,
+    pub mid: Option<String>,
+    pub open: Option<String>,
+    pub blink: Option<String>,
+    pub eye_half: Option<String>,
+    pub eye_close: Option<String>,
+    pub mouth_small: Option<String>,
+    pub mouth_mid: Option<String>,
+    pub mouth_open: Option<String>,
+}
+
+fn load_lipsync_png_data_url(dir: &std::path::Path, candidates: &[&str]) -> Option<String> {
+    for name in candidates {
+        let path = dir.join(name);
+        if path.is_file() {
+            if let Ok(bytes) = fs::read(&path) {
+                if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                    return Some(format!(
+                        "data:image/png;base64,{}",
+                        BASE64_STANDARD.encode(&bytes)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_lipsync_pack_from_dir(dir: &std::path::Path) -> LipsyncPack {
+    let close = load_lipsync_png_data_url(dir, &["close.png", "speak_close.png"]);
+    let small = load_lipsync_png_data_url(dir, &["small.png", "speak_small.png"]);
+    let mid = load_lipsync_png_data_url(dir, &["mid.png", "speak_mid.png"]);
+    let open = load_lipsync_png_data_url(dir, &["open.png", "speak_open.png"]);
+    let blink = load_lipsync_png_data_url(dir, &["blink.png"]);
+    let eye_half = load_lipsync_png_data_url(dir, &["eye_half.png"]);
+    let eye_close = load_lipsync_png_data_url(dir, &["eye_close.png"]);
+    let mouth_small = load_lipsync_png_data_url(dir, &["mouth_small.png"]);
+    let mouth_mid = load_lipsync_png_data_url(dir, &["mouth_mid.png", "mouth_half.png"]);
+    let mouth_open = load_lipsync_png_data_url(dir, &["mouth_open.png"]);
+
+    let ready_mode = determine_lipsync_ready_mode(
+        close.is_some(),
+        small.is_some(),
+        mid.is_some(),
+        open.is_some(),
+        mouth_small.is_some(),
+        mouth_mid.is_some(),
+        mouth_open.is_some(),
+        eye_half.is_some(),
+        eye_close.is_some(),
+    );
+
+    LipsyncPack {
+        ready_mode,
+        close,
+        small,
+        mid,
+        open,
+        blink,
+        eye_half,
+        eye_close,
+        mouth_small,
+        mouth_mid,
+        mouth_open,
+    }
+}
+
+#[tauri::command]
+fn get_lipsync_pack(app: AppHandle) -> Result<LipsyncPack, String> {
+    ensure_avatar_seeds(&app);
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    Ok(load_lipsync_pack_from_dir(&dir))
+}
+
+#[tauri::command]
+fn get_lipsync_status(app: AppHandle) -> Result<LipsyncStatus, String> {
+    ensure_avatar_seeds(&app);
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    Ok(inspect_lipsync_dir(&dir))
+}
+
+#[tauri::command]
+fn save_lipsync_image(
+    app: AppHandle,
+    file_name: String,
+    data_url: String,
+) -> Result<LipsyncStatus, String> {
+    ensure_avatar_seeds(&app);
+    let valid_name = validate_lipsync_filename(&file_name)?;
+    let png_bytes = decode_png_data_url(&data_url)?;
+
+    let dir = get_writable_avatar_dir(&app).join("lipsync");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create lipsync dir: {}", e))?;
+
+    let target_path = dir.join(&valid_name);
+    let tmp_path = dir.join(format!("{}.tmp", valid_name));
+    fs::write(&tmp_path, &png_bytes)
+        .map_err(|e| format!("Failed to write temp PNG file: {}", e))?;
+    if target_path.exists() {
+        let _ = fs::remove_file(&target_path);
+    }
+    fs::rename(&tmp_path, &target_path)
+        .map_err(|e| format!("Failed to finalize PNG file: {}", e))?;
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("settings-updated", ());
+    }
+
+    Ok(inspect_lipsync_dir(&dir))
+}
+
+#[tauri::command]
+async fn open_settings_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(true);
+    }
+
+    let win = WebviewWindowBuilder::new(
+        &app,
+        "settings",
+        WebviewUrl::App("settings.html".into()),
+    )
+    .title("Desktop Mascot for Gemini - 設定")
+    .inner_size(640.0, 720.0)
+    .min_inner_size(480.0, 540.0)
+    .resizable(true)
+    .visible(true)
+    .center()
+    .build()
+    .map_err(|e| format!("Failed to create settings window: {}", e))?;
+
+    let _ = win.set_icon(tauri::include_image!("icons/128x128.png"));
+    let _ = win.set_focus();
+    Ok(true)
+}
+
+#[tauri::command]
+async fn close_settings_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.destroy();
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_avatar_video_pack(app: AppHandle) -> Result<AvatarVideoPack, String> {
+    let avatar_dirs = collect_avatar_dirs(&app);
+
+    let load_one_opt = |name: &str| -> Option<String> {
+        for dir in &avatar_dirs {
+            let file_path = dir.join(name);
+            if file_path.exists() {
+                if let Ok(bytes) = fs::read(&file_path) {
+                    if !bytes.is_empty() {
+                        return Some(format!("data:video/mp4;base64,{}", BASE64_STANDARD.encode(&bytes)));
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let idle = load_one_opt("idle.mp4").unwrap_or_default();
+    let waking = load_one_opt("waking.mp4").unwrap_or_else(|| idle.clone());
+    let working = load_one_opt("working.mp4").unwrap_or_else(|| idle.clone());
+    let making_something = load_one_opt("making_something.mp4").unwrap_or_else(|| working.clone());
+    let milestone_level_up = load_one_opt("milestone_level_up.mp4").unwrap_or_else(|| idle.clone());
+
+    let configs = load_plugin_configs_internal(&app);
+    let mut plugins: Vec<PluginVideoItem> = Vec::new();
+
+    // 候補ディレクトリすべてから plugin/*.mp4 を網羅的に収集・マージ (Issue #38)
+    let mut loaded_plugin_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for d in &avatar_dirs {
+        let pdir = d.join("plugin");
+        if pdir.exists() && pdir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&pdir) {
+                let mut mp4_paths: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|de| de.path()))
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|ext| ext.to_str())
+                                .map(|ext| ext.eq_ignore_ascii_case("mp4"))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                mp4_paths.sort();
+
+                for path in mp4_paths {
+                    let Some(file_name) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+                        continue;
+                    };
+
+                    if loaded_plugin_names.contains(&file_name) {
+                        continue;
+                    }
+
+                    if let Ok(bytes) = fs::read(&path) {
+                        if !bytes.is_empty() {
+                            let data_url =
+                                format!("data:video/mp4;base64,{}", BASE64_STANDARD.encode(&bytes));
+                            loaded_plugin_names.insert(file_name.clone());
+                            plugins.push(PluginVideoItem {
+                                name: file_name,
+                                data_url,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(AvatarVideoPack {
+        idle,
+        waking,
+        working,
+        making_something,
+        milestone_level_up,
+        plugins,
+        setting: configs.setting,
+        quotes: configs.quotes,
+    })
+}
+
+#[tauri::command]
+async fn get_avatar_data_url(
+    app: AppHandle,
+    force_refresh: Option<bool>,
+) -> Result<String, String> {
+    let cache_path = get_avatar_cache_path(&app)?;
+    let force = force_refresh.unwrap_or(false);
+
+    if !force && cache_path.exists() {
+        if let Ok(content) = fs::read_to_string(&cache_path) {
+            let trimmed = content.trim();
+            if trimmed.starts_with("data:video/") {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+
+    // セッションからアバター動画 Base64 を取得
+    let session = ensure_session_window(&app)?;
+    let res = run_bridge_action(&session, "get_avatar", &serde_json::json!({}), 30000).await?;
+
+    let data_url = res
+        .as_str()
+        .ok_or_else(|| "Avatar result is not a string".to_string())?;
+
+    if data_url.starts_with("data:video/") {
+        let _ = fs::write(&cache_path, data_url);
+        Ok(data_url.to_string())
+    } else {
+        Err("Invalid avatar data URL received".to_string())
+    }
+}
+
+#[tauri::command]
+async fn get_chat_messages(
+    app: AppHandle,
+    limit: Option<usize>,
+) -> Result<Vec<ChatMessage>, String> {
+    let session = ensure_session_window(&app)?;
+    let msg_limit = limit.unwrap_or(5);
+    let res = run_bridge_action(
+        &session,
+        "get_messages",
+        &serde_json::json!({ "limit": msg_limit }),
+        8000,
+    )
+    .await?;
+
+    let messages: Vec<ChatMessage> = serde_json::from_value(res)
+        .map_err(|e| format!("Failed to parse chat messages: {}", e))?;
+    Ok(messages)
+}
+
+#[tauri::command]
+async fn inspect_latest_message(app: AppHandle) -> Result<serde_json::Value, String> {
+    let session = ensure_session_window(&app)?;
+    let res = run_bridge_action(&session, "inspect_latest", &serde_json::json!({}), 20000).await;
+    match res {
+        Ok(val) => {
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                let dump_path = dir.join("latest_inspect.json");
+                let _ = fs::write(&dump_path, serde_json::to_string_pretty(&val).unwrap_or_default());
+            }
+            Ok(val)
+        }
+        Err(e) => {
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                let dump_path = dir.join("latest_inspect_error.txt");
+                let _ = fs::write(&dump_path, format!("inspect_latest error: {}", e));
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn prepare_session_before_bridge_send(app: &AppHandle, session: &WebviewWindow) {
+    // 1. OS 復帰リロードが進行中であれば完了を最大 10 秒待機して衝突を防ぐ (Issue #92)
+    if SESSION_RELOADING.load(Ordering::Acquire) {
+        let start = Instant::now();
+        while SESSION_RELOADING.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    // 2. スリープ復帰後の保留リカバリが残っており、セッションがフォアグラウンドでフォーカスを持っていない
+    //    （非表示・最小化・他ウィンドウの裏側）なら送信直前に安全リロードを回収
+    if PENDING_POST_RESUME_RECOVERY.load(Ordering::Acquire) {
+        let is_visible = session.is_visible().unwrap_or(false);
+        let is_minimized = session.is_minimized().unwrap_or(false);
+        let is_focused = session.is_focused().unwrap_or(false);
+        if !is_session_foreground_active(is_visible, is_minimized, is_focused, false) {
+            append_recovery_log(
+                app,
+                "pre_send_resume_recovery",
+                &format!(
+                    "trigger=send_chat_message, visible={}, minimized={}, focused={}",
+                    is_visible, is_minimized, is_focused
+                ),
+            );
+            if let Ok(res) = reload_session_internal(
+                app.clone(),
+                "pre_send_resume_recovery".to_string(),
+                false,
+                false,
+            )
+            .await
+            {
+                if res.success {
+                    PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn send_chat_message(
+    app: AppHandle,
+    text: String,
+) -> Result<serde_json::Value, String> {
+    let session = ensure_session_window(&app)?;
+    prepare_session_before_bridge_send(&app, &session).await;
+    run_bridge_action(
+        &session,
+        "send_message",
+        &serde_json::json!({ "text": text }),
+        8000,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_usage_limit(
+    app: AppHandle,
+    force_refresh: Option<bool>,
+) -> Result<UsageLimitInfo, String> {
+    let force = force_refresh.unwrap_or(false);
+    if !force {
+        let config = load_config_internal(&app);
+        if let Some(mut info) = config.last_limit_info {
+            if info.used_percent.is_some() || info.remaining_percent.is_some() {
+                // キャッシュのTTLチェック (2分以内ならキャッシュ有効、それ以上経過していたら自動再取得)
+                let is_fresh = chrono::NaiveDateTime::parse_from_str(&format!("{}:00", info.updated_at), "%Y-%m-%d %H:%M:%S")
+                    .map(|dt| {
+                        let now = Local::now().naive_local();
+                        now.signed_duration_since(dt).num_seconds() < 120
+                    })
+                    .unwrap_or(false);
+
+                if is_fresh {
+                    if info.reset_text.contains("mp4") || info.reset_text.contains("KB") {
+                        info.reset_text = "1週間の上限は11月6日にリセットされます".to_string();
+                        let fixed = info.clone();
+                        update_config_internal(&app, |cfg| {
+                            cfg.last_limit_info = Some(fixed);
+                        });
+                    }
+                    return Ok(info);
+                }
+            }
+        }
+    }
+
+    let session = ensure_session_window(&app)?;
+    // §16 ガードレール①: session WebView が可視状態（フルUI表示中）のとき、または非強制取得（定期ポーリング）時は自動画面遷移を抑止 (Issue #49)
+    let is_session_visible = session.is_visible().unwrap_or(false) && !session.is_minimized().unwrap_or(false);
+    let passive_only = is_session_visible || !force;
+    let res = match run_bridge_action(
+        &session,
+        "fetch_limit",
+        &serde_json::json!({ "passiveOnly": passive_only }),
+        15000,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if force {
+                append_recovery_log(
+                    &app,
+                    "usage_limit_trace",
+                    &format!("force={}, visible={}, bridge_err={}", force, is_session_visible, e),
+                );
+            }
+            return Err(e);
+        }
+    };
+
+    let debug_trace = res
+        .get("debug_trace")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+
+    let plan_name = res
+        .get("plan_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("無料プラン")
+        .to_string();
+
+    let mut used_percent = res
+        .get("used_percent")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+
+    let mut remaining_percent = res
+        .get("remaining_percent")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+
+    // used_percent と remaining_percent の相互自動補完 (Issue #33)
+    if remaining_percent.is_none() && used_percent.is_some() {
+        remaining_percent = Some(100u32.saturating_sub(used_percent.unwrap()));
+    } else if used_percent.is_none() && remaining_percent.is_some() {
+        used_percent = Some(100u32.saturating_sub(remaining_percent.unwrap()));
+    }
+
+    let reset_text = res
+        .get("reset_text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let now_str = Local::now().format("%Y-%m-%d %H:%M").to_string();
+
+    let info = UsageLimitInfo {
+        plan_name,
+        used_percent,
+        remaining_percent,
+        reset_text,
+        updated_at: now_str.clone(),
+    };
+
+    if info.used_percent.is_some() || info.remaining_percent.is_some() {
+        let prev_cfg = load_config_internal(&app);
+        let changed = has_usage_limit_changed(prev_cfg.last_limit_info.as_ref(), &info);
+        if force {
+            append_recovery_log(
+                &app,
+                "usage_limit_trace",
+                &format!(
+                    "force={}, visible={}, passive={}, trace={}, rem={:?}, used={:?}, changed={}",
+                    force, is_session_visible, passive_only, debug_trace, info.remaining_percent, info.used_percent, changed
+                ),
+            );
+        }
+        let saved = info.clone();
+        if changed {
+            update_config_internal(&app, |cfg| {
+                cfg.last_limit_info = Some(saved);
+            });
+        } else {
+            update_config_memory_only(&app, |cfg| {
+                cfg.last_limit_info = Some(saved);
+            });
+        }
+        return Ok(info);
+    }
+
+    if force {
+        append_recovery_log(
+            &app,
+            "usage_limit_trace",
+            &format!(
+                "force={}, visible={}, passive={}, trace={}, result=no_percent_fallback_to_prev",
+                force, is_session_visible, passive_only, debug_trace
+            ),
+        );
+    }
+
+    let latest_cfg = load_config_internal(&app);
+    if let Some(mut prev) = latest_cfg.last_limit_info {
+        if prev.used_percent.is_some() || prev.remaining_percent.is_some() {
+            if prev.reset_text.contains("mp4") || prev.reset_text.contains("KB") {
+                prev.reset_text = "".to_string();
+                let fixed = prev.clone();
+                update_config_internal(&app, |cfg| {
+                    cfg.last_limit_info = Some(fixed);
+                });
+            }
+            return Ok(prev);
+        }
+    }
+
+    // キャッシュも無く新規取得も未完了の場合、未取得状態の UsageLimitInfo を返す（架空のパーセント値は設定しない）
+    let fallback = UsageLimitInfo {
+        plan_name: "無料プラン".to_string(),
+        used_percent: None,
+        remaining_percent: None,
+        reset_text: "セッション画面の[設定>一般]で同期".to_string(),
+        updated_at: now_str,
+    };
+    Ok(fallback)
+}
+
+#[tauri::command]
+async fn get_avatar_state(app: AppHandle) -> Result<serde_json::Value, String> {
+    let session = ensure_session_window(&app)?;
+    run_bridge_action(&session, "get_avatar_state", &serde_json::json!({}), 4000).await
+}
+
+#[tauri::command]
+async fn check_bridge_health(app: AppHandle) -> Result<serde_json::Value, String> {
+    let session = ensure_session_window(&app)?;
+    let res = run_bridge_action(&session, "check_health", &serde_json::json!({}), 6000).await?;
+    if let Some(name) = res.get("avatar_name").and_then(|v| v.as_str()) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            let trimmed_owned = trimmed.to_string();
+            update_config_internal(&app, |config| {
+                if config.avatar_name != trimmed_owned {
+                    config.avatar_name = trimmed_owned;
+                }
+            });
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn get_gadget_config(app: AppHandle) -> Result<GadgetConfig, String> {
+    Ok(load_config_internal(&app))
+}
+
+#[tauri::command]
+fn save_gadget_config(app: AppHandle, config: GadgetConfig) -> Result<(), String> {
+    save_config_internal(&app, &config)
+}
+
+fn get_nearest_monitor(win: &WebviewWindow, target_x: i32, target_y: i32) -> Option<tauri::Monitor> {
+    if let Ok(monitors) = win.available_monitors() {
+        if monitors.is_empty() {
+            return None;
+        }
+        // 1. target 座標を内包するモニタを探す
+        for mon in &monitors {
+            let pos = mon.position();
+            let size = mon.size();
+            if target_x >= pos.x
+                && target_x < pos.x + size.width as i32
+                && target_y >= pos.y
+                && target_y < pos.y + size.height as i32
+            {
+                return Some(mon.clone());
+            }
+        }
+        // 2. target 座標に最も近いモニタ（中心点間距離の二乗が最小のモニタ）
+        let mut best: Option<(i64, tauri::Monitor)> = None;
+        for mon in monitors {
+            let pos = mon.position();
+            let size = mon.size();
+            let cx = pos.x as i64 + (size.width as i64) / 2;
+            let cy = pos.y as i64 + (size.height as i64) / 2;
+            let dx = cx - (target_x as i64);
+            let dy = cy - (target_y as i64);
+            let dist_sq = dx * dx + dy * dy;
+            match best {
+                Some((d, _)) if dist_sq < d => best = Some((dist_sq, mon)),
+                None => best = Some((dist_sq, mon)),
+                _ => {}
+            }
+        }
+        if let Some((_, mon)) = best {
+            return Some(mon);
+        }
+    }
+    win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten())
+}
+
+fn get_mascot_default_position(win: &WebviewWindow, scale_str: &str) -> (i32, i32) {
+    let (mw, mh, _) = get_mascot_dimensions(scale_str);
+    let monitor = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let mon_pos = monitor.position();
+        let mon_size = monitor.size();
+        let scale = monitor.scale_factor();
+        let win_w = (mw * scale) as i32;
+        let win_h = (mh * scale) as i32;
+        // デスクトップ右下隅（タスクバーの上マージン約 56px、右端マージン約 20px）
+        let x = mon_pos.x + (mon_size.width as i32) - win_w - 20;
+        let y = mon_pos.y + (mon_size.height as i32) - win_h - 56;
+        (x, y)
+    } else {
+        (100, 100)
+    }
+}
+
+fn clamp_window_to_monitor(
+    win: &WebviewWindow,
+    target_pos: Option<(i32, i32)>,
+    target_size: Option<tauri::PhysicalSize<u32>>,
+) {
+    let cur_pos = win.outer_position().unwrap_or(tauri::PhysicalPosition::new(100, 100));
+    let (tx, ty) = target_pos.unwrap_or((cur_pos.x, cur_pos.y));
+
+    // target 座標に最も近いモニタを最優先で確実に選択
+    let monitor = get_nearest_monitor(win, tx, ty)
+        .or_else(|| win.current_monitor().ok().flatten())
+        .or_else(|| win.primary_monitor().ok().flatten());
+
+    let Some(monitor) = monitor else {
+        let _ = win.set_position(tauri::PhysicalPosition::new(tx, ty));
+        return;
+    };
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let win_size = target_size.unwrap_or_else(|| {
+        win.outer_size().unwrap_or(tauri::PhysicalSize::new(360, 580))
+    });
+
+    let mut x = tx;
+    let mut y = ty;
+
+    let max_x = mon_pos.x + (mon_size.width as i32) - (win_size.width as i32) - 12;
+    let max_y = mon_pos.y + (mon_size.height as i32) - (win_size.height as i32) - 48;
+    let min_x = mon_pos.x + 12;
+    let min_y = mon_pos.y + 12;
+
+    if x > max_x { x = max_x; }
+    if x < min_x { x = min_x; }
+    if y > max_y { y = max_y; }
+    if y < min_y { y = min_y; }
+
+    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+#[tauri::command]
+async fn toggle_size_mode(app: AppHandle) -> Result<String, String> {
+    let mut config = load_config_internal(&app);
+    let prev_mode = config.size_mode.clone();
+    
+    // もし現在 mascot なら直前の通常モードへ復元
+    if prev_mode == "mascot" {
+        return restore_from_mascot(app).await;
+    }
+
+    let next_mode = if prev_mode == "small" {
+        "large".to_string()
+    } else {
+        "small".to_string()
+    };
+
+    if let Some(win) = app.get_webview_window("main") {
+        if let Ok(cur_pos) = win.outer_position() {
+            if prev_mode == "small" {
+                config.small_pos = Some((cur_pos.x, cur_pos.y));
+            } else if prev_mode == "large" {
+                config.large_pos = Some((cur_pos.x, cur_pos.y));
+            }
+        }
+
+        let (w, h) = if next_mode == "large" {
+            (LARGE_WIDTH, LARGE_HEIGHT)
+        } else {
+            (SMALL_WIDTH, SMALL_HEIGHT)
+        };
+        let scale_factor = win.scale_factor().unwrap_or(1.0);
+        let target_size = tauri::PhysicalSize::new((w * scale_factor).round() as u32, (h * scale_factor).round() as u32);
+        let _ = win.set_size(LogicalSize::new(w, h));
+
+        let saved_target = if next_mode == "large" {
+            config.large_pos
+        } else {
+            config.small_pos
+        };
+        clamp_window_to_monitor(&win, saved_target, Some(target_size));
+    }
+
+    config.size_mode = next_mode.clone();
+    config.last_normal_mode = next_mode.clone();
+    let _ = save_config_internal(&app, &config);
+    set_mascot_mode_hit_state(&app, next_mode == "mascot");
+
+    Ok(next_mode)
+}
+
+#[tauri::command]
+async fn enter_mascot_mode(app: AppHandle) -> Result<String, String> {
+    let mut config = load_config_internal(&app);
+    let prev_mode = config.size_mode.clone();
+
+    if prev_mode != "mascot" {
+        config.last_normal_mode = prev_mode.clone();
+    }
+
+    IS_RESTORING_MASCOT.store(true, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false) {
+            if let Ok(cur_pos) = win.outer_position() {
+                if cur_pos.x > -10000 && cur_pos.y > -10000 {
+                    if prev_mode == "small" {
+                        config.small_pos = Some((cur_pos.x, cur_pos.y));
+                    } else if prev_mode == "large" {
+                        config.large_pos = Some((cur_pos.x, cur_pos.y));
+                    }
+                }
+            }
+        }
+
+        let (mw, mh, _) = get_mascot_dimensions(&config.mascot_scale);
+        let scale_factor = win.scale_factor().unwrap_or(1.0);
+        let target_size = tauri::PhysicalSize::new((mw * scale_factor).round() as u32, (mh * scale_factor).round() as u32);
+        let _ = win.set_size(LogicalSize::new(mw, mh));
+        let saved_pos = get_last_mascot_pos().or(config.mascot_pos);
+        let target_pos = saved_pos.unwrap_or_else(|| get_mascot_default_position(&win, &config.mascot_scale));
+        clamp_window_to_monitor(&win, Some(target_pos), Some(target_size));
+        if let Ok(new_pos) = win.outer_position() {
+            if new_pos.x > -10000 && new_pos.y > -10000 {
+                set_last_mascot_pos((new_pos.x, new_pos.y));
+                config.mascot_pos = Some((new_pos.x, new_pos.y));
+            }
+        }
+    }
+    IS_RESTORING_MASCOT.store(false, Ordering::SeqCst);
+
+    config.size_mode = "mascot".to_string();
+    let _ = save_config_internal(&app, &config);
+    set_mascot_mode_hit_state(&app, true);
+
+    Ok("mascot".to_string())
+}
+
+#[tauri::command]
+async fn set_mascot_scale(app: AppHandle, scale: String) -> Result<String, String> {
+    let mut config = load_config_internal(&app);
+    let old_scale = config.mascot_scale.clone();
+    let scale_str = match scale.as_str() {
+        "large" => "large",
+        "small" => "small",
+        _ => "standard",
+    };
+    config.mascot_scale = scale_str.to_string();
+
+    IS_RESTORING_MASCOT.store(true, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        if config.size_mode == "mascot" {
+            let (old_lw, old_lh, _) = get_mascot_dimensions(&old_scale);
+            let (new_lw, new_lh, _) = get_mascot_dimensions(scale_str);
+
+            let cur_pos = win.outer_position().unwrap_or(tauri::PhysicalPosition::new(100, 100));
+            let scale_factor = win.scale_factor().unwrap_or(1.0);
+
+            let old_pw = (old_lw * scale_factor).round() as i32;
+            let old_ph = (old_lh * scale_factor).round() as i32;
+            let new_pw = (new_lw * scale_factor).round() as i32;
+            let new_ph = (new_lh * scale_factor).round() as i32;
+
+            let old_avatar_lw = get_mascot_avatar_size(&old_scale);
+            let new_avatar_lw = get_mascot_avatar_size(scale_str);
+
+            let old_avatar_pw = old_avatar_lw * scale_factor;
+            let new_avatar_pw = new_avatar_lw * scale_factor;
+            let pad_p = 6.0 * scale_factor;
+
+            // 現在の bubble-on-left 状態に基づいてアバターの絶対中心座標を厳密に算出
+            let is_on_right = config.mascot_bubble_on_left;
+
+            let cur_avatar_cx = if is_on_right {
+                (cur_pos.x as f64) + (old_pw as f64) - (pad_p + old_avatar_pw / 2.0)
+            } else {
+                (cur_pos.x as f64) + (pad_p + old_avatar_pw / 2.0)
+            };
+            let cur_avatar_cy = (cur_pos.y as f64) + (old_ph as f64) / 2.0;
+
+            // 新しいウィンドウ位置: アバターの画面中心座標が寸分違わず一致するように逆算
+            let target_x = if is_on_right {
+                cur_avatar_cx - ((new_pw as f64) - (pad_p + new_avatar_pw / 2.0))
+            } else {
+                cur_avatar_cx - (pad_p + new_avatar_pw / 2.0)
+            }.round() as i32;
+
+            let target_y = (cur_avatar_cy - (new_ph as f64) / 2.0).round() as i32;
+
+            let _ = win.set_size(LogicalSize::new(new_lw, new_lh));
+            let _ = win.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+
+            set_last_mascot_pos((target_x, target_y));
+            config.mascot_pos = Some((target_x, target_y));
+        }
+        let _ = win.emit("mascot-scale-changed", scale_str);
+    }
+    IS_RESTORING_MASCOT.store(false, Ordering::SeqCst);
+
+    let _ = save_config_internal(&app, &config);
+    Ok(scale_str.to_string())
+}
+
+#[tauri::command]
+async fn sync_mascot_bubble_direction(app: AppHandle, current_on_left: bool) -> Result<bool, String> {
+    let mut config = load_config_internal(&app);
+    if config.size_mode != "mascot" {
+        return Ok(config.mascot_bubble_on_left);
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        if !win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
+            return Ok(config.mascot_bubble_on_left);
+        }
+        if let Ok(cur_pos) = win.outer_position() {
+            if cur_pos.x <= -10000 || cur_pos.y <= -10000 {
+                return Ok(config.mascot_bubble_on_left);
+            }
+            let scale_factor = win.scale_factor().unwrap_or(1.0);
+            let (mw, mh, _) = get_mascot_dimensions(&config.mascot_scale);
+            let avatar_lw = get_mascot_avatar_size(&config.mascot_scale);
+
+            let win_pw = (mw * scale_factor).round() as f64;
+            let win_ph = (mh * scale_factor).round() as f64;
+            let avatar_pw = avatar_lw * scale_factor;
+            let pad_p = 6.0 * scale_factor;
+
+            // 現在の CSS 状態 (current_on_left) におけるアバターの中心座標
+            let avatar_cx = if current_on_left {
+                (cur_pos.x as f64) + win_pw - (pad_p + avatar_pw / 2.0)
+            } else {
+                (cur_pos.x as f64) + (pad_p + avatar_pw / 2.0)
+            };
+            let avatar_cy = (cur_pos.y as f64) + win_ph / 2.0;
+
+            let best_mon = get_nearest_monitor(&win, avatar_cx.round() as i32, avatar_cy.round() as i32);
+            let mon_center_x = best_mon
+                .as_ref()
+                .map(|m| m.position().x as f64 + (m.size().width as f64) / 2.0)
+                .unwrap_or(960.0);
+
+            let new_on_left = avatar_cx > mon_center_x;
+
+            let final_x = if new_on_left != current_on_left {
+                let tx = if new_on_left {
+                    avatar_cx - (win_pw - (pad_p + avatar_pw / 2.0))
+                } else {
+                    avatar_cx - (pad_p + avatar_pw / 2.0)
+                }.round() as i32;
+                IS_RESTORING_MASCOT.store(true, Ordering::SeqCst);
+                let _ = win.set_position(tauri::PhysicalPosition::new(tx, cur_pos.y));
+                IS_RESTORING_MASCOT.store(false, Ordering::SeqCst);
+                tx
+            } else {
+                cur_pos.x
+            };
+
+            set_last_mascot_pos((final_x, cur_pos.y));
+            config.mascot_pos = Some((final_x, cur_pos.y));
+            config.mascot_bubble_on_left = new_on_left;
+            let _ = save_config_internal(&app, &config);
+            return Ok(new_on_left);
+        }
+    }
+    Ok(config.mascot_bubble_on_left)
+}
+
+#[tauri::command]
+async fn save_current_window_position(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        if !win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
+            return Ok(());
+        }
+        if let Ok(pos) = win.outer_position() {
+            if pos.x > -10000 && pos.y > -10000 {
+                update_config_internal(&app, |config| {
+                    if config.size_mode == "mascot" {
+                        set_last_mascot_pos((pos.x, pos.y));
+                        config.mascot_pos = Some((pos.x, pos.y));
+                    } else if config.size_mode == "large" {
+                        config.large_pos = Some((pos.x, pos.y));
+                    } else {
+                        config.small_pos = Some((pos.x, pos.y));
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn restore_from_mascot(app: AppHandle) -> Result<String, String> {
+    let mut config = load_config_internal(&app);
+    let target_mode = if config.last_normal_mode == "large" {
+        "large"
+    } else {
+        "small"
+    };
+
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false) {
+            if let Ok(cur_pos) = win.outer_position() {
+                if cur_pos.x > -10000 && cur_pos.y > -10000 && config.size_mode == "mascot" {
+                    set_last_mascot_pos((cur_pos.x, cur_pos.y));
+                    config.mascot_pos = Some((cur_pos.x, cur_pos.y));
+                }
+            }
+        }
+
+        let (w, h) = if target_mode == "large" {
+            (LARGE_WIDTH, LARGE_HEIGHT)
+        } else {
+            (SMALL_WIDTH, SMALL_HEIGHT)
+        };
+        let scale_factor = win.scale_factor().unwrap_or(1.0);
+        let target_size = tauri::PhysicalSize::new((w * scale_factor).round() as u32, (h * scale_factor).round() as u32);
+        let _ = win.set_size(LogicalSize::new(w, h));
+
+        let saved_target = if target_mode == "large" {
+            config.large_pos
+        } else {
+            config.small_pos
+        };
+        clamp_window_to_monitor(&win, saved_target, Some(target_size));
+    }
+
+    config.size_mode = target_mode.to_string();
+    let _ = save_config_internal(&app, &config);
+    set_mascot_mode_hit_state(&app, false);
+
+    Ok(target_mode.to_string())
+}
+
+#[tauri::command]
+async fn open_in_browser(app: AppHandle) -> Result<(), String> {
+    let _ = app.opener().open_url(BROWSER_URL, None::<&str>);
+    Ok(())
+}
+
+async fn restore_mascot_window(app: &AppHandle, focus: bool) {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let mut cfg = load_config_internal(app);
+        if cfg.size_mode != "mascot" {
+            let _ = enter_mascot_mode(app.clone()).await;
+            cfg = load_config_internal(app);
+        }
+        let (mw, mh, _) = get_mascot_dimensions(&cfg.mascot_scale);
+        let scale_factor = main_win.scale_factor().unwrap_or(1.0);
+        let target_size = tauri::PhysicalSize::new((mw * scale_factor).round() as u32, (mh * scale_factor).round() as u32);
+        let _ = main_win.set_size(LogicalSize::new(mw, mh));
+
+        let target_pos = get_last_mascot_pos()
+            .or(cfg.mascot_pos)
+            .unwrap_or_else(|| get_mascot_default_position(&main_win, &cfg.mascot_scale));
+
+        IS_RESTORING_MASCOT.store(true, Ordering::SeqCst);
+        clamp_window_to_monitor(&main_win, Some(target_pos), Some(target_size));
+        let _ = main_win.show();
+        let _ = main_win.unminimize();
+        let _ = main_win.set_always_on_top(true);
+        clamp_window_to_monitor(&main_win, Some(target_pos), Some(target_size));
+        if let Ok(new_pos) = main_win.outer_position() {
+            if new_pos.x > -10000 && new_pos.y > -10000 {
+                set_last_mascot_pos((new_pos.x, new_pos.y));
+                update_config_internal(app, |c| {
+                    if c.size_mode == "mascot" {
+                        c.mascot_pos = Some((new_pos.x, new_pos.y));
+                    }
+                });
+            }
+        }
+        IS_RESTORING_MASCOT.store(false, Ordering::SeqCst);
+        set_mascot_mode_hit_state(app, true);
+        let _ = main_win.emit("session-visibility-changed", false);
+        if focus {
+            let _ = main_win.set_focus();
+        }
+    }
+}
+
+#[tauri::command]
+async fn reset_mascot_position(app: AppHandle) -> Result<(), String> {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let cfg = load_config_internal(&app);
+        let def_pos = get_mascot_default_position(&main_win, &cfg.mascot_scale);
+        let (mw, mh, _) = get_mascot_dimensions(&cfg.mascot_scale);
+        let scale_factor = main_win.scale_factor().unwrap_or(1.0);
+        let target_size = tauri::PhysicalSize::new((mw * scale_factor).round() as u32, (mh * scale_factor).round() as u32);
+        
+        IS_RESTORING_MASCOT.store(true, Ordering::SeqCst);
+        clamp_window_to_monitor(&main_win, Some(def_pos), Some(target_size));
+        let _ = main_win.show();
+        let _ = main_win.unminimize();
+        let _ = main_win.set_always_on_top(true);
+        if let Ok(new_pos) = main_win.outer_position() {
+            set_last_mascot_pos((new_pos.x, new_pos.y));
+            update_config_internal(&app, |c| {
+                c.mascot_pos = Some((new_pos.x, new_pos.y));
+            });
+        }
+        IS_RESTORING_MASCOT.store(false, Ordering::SeqCst);
+        let _ = main_win.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_or_show_session(app: AppHandle) -> Result<SessionStatus, String> {
+    let session = ensure_session_window(&app)?;
+    
+    // セッション表示時はマスコットへ未読クリアを通知し、現在位置を保存して非表示にする
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("clear-unread", ());
+        let _ = main_win.emit("session-visibility-changed", true);
+        if main_win.is_visible().unwrap_or(false) && !main_win.is_minimized().unwrap_or(false) {
+            if let Ok(pos) = main_win.outer_position() {
+                if pos.x > -10000 && pos.y > -10000 {
+                    set_last_mascot_pos((pos.x, pos.y));
+                    update_config_internal(&app, |cfg| {
+                        if cfg.size_mode == "mascot" {
+                            cfg.mascot_pos = Some((pos.x, pos.y));
+                        }
+                    });
+                }
+            }
+        }
+        let _ = main_win.hide();
+    }
+
+    let _ = session.eval("window.__GEMINI_SESSION_VISIBLE__ = true;");
+    // 表示直前に配置先モニタ基準でサイズ・位置を再適用（非表示中の異種DPI膨張対策）(Issue #78)
+    if !session.is_maximized().unwrap_or(false) {
+        let cfg = load_config_internal(&app);
+        apply_session_window_bounds(&session, &cfg);
+    }
+    let _ = session.show();
+    let _ = session.unminimize();
+    let _ = session.set_focus();
+
+    let title = session.title().ok();
+    let url = session.url().ok().map(|u| u.to_string());
+    Ok(SessionStatus {
+        exists: true,
+        visible: true,
+        title,
+        url,
+    })
+}
+
+#[tauri::command]
+async fn hide_session(app: AppHandle) -> Result<SessionStatus, String> {
+    if let Some(session) = app.get_webview_window("session") {
+        if !session.is_minimized().unwrap_or(false)
+            && !session.is_maximized().unwrap_or(false)
+            && session.is_visible().unwrap_or(false)
+        {
+            let pos_opt = session
+                .outer_position()
+                .ok()
+                .filter(|p| p.x > -10000 && p.y > -10000)
+                .map(|p| (p.x, p.y));
+            let size_opt = session.inner_size().ok().and_then(|p_size| {
+                let scale = session.scale_factor().unwrap_or(1.0);
+                let w = p_size.width as f64 / scale;
+                let h = p_size.height as f64 / scale;
+                if w >= 250.0 && h >= 250.0 {
+                    Some((w, h))
+                } else {
+                    None
+                }
+            });
+            update_config_internal(&app, |config| {
+                if let Some(p) = pos_opt {
+                    config.session_pos = Some(p);
+                }
+                if let Some(s) = size_opt {
+                    config.session_size = Some(s);
+                }
+            });
+        }
+
+        let _ = session.eval("window.__GEMINI_SESSION_VISIBLE__ = false;");
+        let _ = session.hide();
+
+        // セッション非表示時はマスコットモードを表示（位置をリセットせず既存位置で復元）
+        restore_mascot_window(&app, true).await;
+
+        let title = session.title().ok();
+        let url = session.url().ok().map(|u| u.to_string());
+        Ok(SessionStatus {
+            exists: true,
+            visible: false,
+            title,
+            url,
+        })
+    } else {
+        Ok(SessionStatus {
+            exists: false,
+            visible: false,
+            title: None,
+            url: None,
+        })
+    }
+}
+
+#[tauri::command]
+async fn toggle_minimize_restore(app: AppHandle) -> Result<String, String> {
+    let session = ensure_session_window(&app)?;
+    let is_visible = session.is_visible().unwrap_or(false);
+    let is_focused = session.is_focused().unwrap_or(false);
+    let is_minimized = session.is_minimized().unwrap_or(false);
+
+    if is_visible && is_focused && !is_minimized {
+        let _ = hide_session(app).await;
+        Ok("mascot".to_string())
+    } else if !is_visible {
+        // セッション非表示時: マスコットが最小化・非表示になっていたらマスコットを優先復帰
+        if let Some(main_win) = app.get_webview_window("main") {
+            let main_visible = main_win.is_visible().unwrap_or(false);
+            let main_minimized = main_win.is_minimized().unwrap_or(false);
+            if !main_visible || main_minimized {
+                restore_mascot_window(&app, true).await;
+                return Ok("mascot".to_string());
+            }
+        }
+        let _ = open_or_show_session(app).await;
+        Ok("session".to_string())
+    } else {
+        let _ = open_or_show_session(app).await;
+        Ok("session".to_string())
+    }
+}
+
+#[tauri::command]
+async fn open_mascot_devtools(app: AppHandle) -> Result<bool, String> {
+    if let Some(main_win) = app.get_webview_window("main") {
+        main_win.open_devtools();
+        Ok(true)
+    } else {
+        Err("main window not found".to_string())
+    }
+}
+
+#[tauri::command]
+async fn open_session_devtools(app: AppHandle) -> Result<bool, String> {
+    let session = ensure_session_window(&app)?;
+    session.open_devtools();
+    Ok(true)
+}
+
+#[tauri::command]
+async fn get_session_status(app: AppHandle) -> Result<SessionStatus, String> {
+    let session = ensure_session_window(&app)?;
+    let visible = session.is_visible().unwrap_or(false);
+    let title = session.title().ok();
+    let url = session.url().ok().map(|u| u.to_string());
+    Ok(SessionStatus {
+        exists: true,
+        visible,
+        title,
+        url,
+    })
+}
+
+#[tauri::command]
+fn log_session_recovery_event(app: AppHandle, event: String, detail: String) -> bool {
+    append_recovery_log(&app, &event, &detail);
+    true
+}
+
+#[tauri::command]
+async fn inspect_session_reload_safety(app: AppHandle) -> Result<serde_json::Value, String> {
+    if mcp_server::has_pending_job() {
+        return Ok(serde_json::json!({
+            "safe": false,
+            "isGenerating": true,
+            "reason": "mcp_job_pending"
+        }));
+    }
+    let session = ensure_session_window(&app)?;
+    run_bridge_action(&session, "inspect_reload_safety", &serde_json::json!({}), 3000).await
+}
+
+#[tauri::command]
+async fn reload_session(
+    app: AppHandle,
+    reason: Option<String>,
+    force: Option<bool>,
+) -> Result<SessionReloadResult, String> {
+    let reason_str = reason.unwrap_or_else(|| "manual".to_string());
+    let is_force = force.unwrap_or(false);
+    reload_session_internal(app, reason_str, is_force, false).await
+}
+
+async fn reload_session_internal(
+    app: AppHandle,
+    reason_str: String,
+    is_force: bool,
+    allow_stale_generating_override: bool,
+) -> Result<SessionReloadResult, String> {
+
+    if SESSION_RELOADING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        append_recovery_log(
+            &app,
+            "reload_skipped",
+            &format!("reason={}, guard=already_reloading", reason_str),
+        );
+        return Ok(SessionReloadResult {
+            executed: false,
+            success: false,
+            reason: reason_str,
+            skipped_reason: Some("already_reloading".to_string()),
+            before_url: String::new(),
+            after_url: String::new(),
+            url_matched: false,
+            ready: false,
+        });
+    }
+    let _reload_guard = SessionReloadGuard;
+
+    let session = ensure_session_window(&app)?;
+    let before_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+
+    if !is_force && mcp_server::has_pending_job() {
+        append_recovery_log(
+            &app,
+            "reload_skipped",
+            &format!("reason={}, guard=mcp_job_pending, url={}", reason_str, before_url),
+        );
+        return Ok(SessionReloadResult {
+            executed: false,
+            success: false,
+            reason: reason_str,
+            skipped_reason: Some("mcp_job_pending".to_string()),
+            before_url: before_url.clone(),
+            after_url: before_url,
+            url_matched: true,
+            ready: false,
+        });
+    }
+
+    if !is_force {
+        let is_visible = session.is_visible().unwrap_or(false);
+        let is_minimized = session.is_minimized().unwrap_or(false);
+        let is_focused = session.is_focused().unwrap_or(false);
+        if is_session_foreground_active(is_visible, is_minimized, is_focused, false) {
+            append_recovery_log(
+                &app,
+                "reload_skipped",
+                &format!(
+                    "reason={}, guard=session_visible, focused=true, url={}",
+                    reason_str, before_url
+                ),
+            );
+            return Ok(SessionReloadResult {
+                executed: false,
+                success: false,
+                reason: reason_str,
+                skipped_reason: Some("session_visible".to_string()),
+                before_url: before_url.clone(),
+                after_url: before_url,
+                url_matched: true,
+                ready: false,
+            });
+        }
+
+        match run_bridge_action(&session, "inspect_reload_safety", &serde_json::json!({}), 3000).await {
+            Ok(val) => {
+                let doc_has_focus = val
+                    .get("hasFocus")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if is_session_foreground_active(is_visible, is_minimized, is_focused, doc_has_focus)
+                {
+                    append_recovery_log(
+                        &app,
+                        "reload_skipped",
+                        &format!(
+                            "reason={}, guard=session_visible, doc_has_focus=true, url={}",
+                            reason_str, before_url
+                        ),
+                    );
+                    return Ok(SessionReloadResult {
+                        executed: false,
+                        success: false,
+                        reason: reason_str,
+                        skipped_reason: Some("session_visible".to_string()),
+                        before_url: before_url.clone(),
+                        after_url: before_url,
+                        url_matched: true,
+                        ready: false,
+                    });
+                }
+                if !allow_stale_generating_override
+                    && val.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(false)
+                {
+                    append_recovery_log(
+                        &app,
+                        "reload_skipped",
+                        &format!("reason={}, guard=session_generating, url={}", reason_str, before_url),
+                    );
+                    return Ok(SessionReloadResult {
+                        executed: false,
+                        success: false,
+                        reason: reason_str,
+                        skipped_reason: Some("session_generating".to_string()),
+                        before_url: before_url.clone(),
+                        after_url: before_url,
+                        url_matched: true,
+                        ready: false,
+                    });
+                }
+                if val.get("hasDraft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    append_recovery_log(
+                        &app,
+                        "reload_skipped",
+                        &format!("reason={}, guard=session_draft_present, url={}", reason_str, before_url),
+                    );
+                    return Ok(SessionReloadResult {
+                        executed: false,
+                        success: false,
+                        reason: reason_str,
+                        skipped_reason: Some("session_draft_present".to_string()),
+                        before_url: before_url.clone(),
+                        after_url: before_url,
+                        url_matched: true,
+                        ready: false,
+                    });
+                }
+            }
+            Err(err) => {
+                append_recovery_log(
+                    &app,
+                    "reload_skipped",
+                    &format!("reason={}, guard=safety_check_unavailable ({}), url={}", reason_str, err, before_url),
+                );
+                return Ok(SessionReloadResult {
+                    executed: false,
+                    success: false,
+                    reason: reason_str,
+                    skipped_reason: Some("safety_check_unavailable".to_string()),
+                    before_url: before_url.clone(),
+                    after_url: before_url,
+                    url_matched: true,
+                    ready: false,
+                });
+            }
+        }
+    }
+
+    append_recovery_log(
+        &app,
+        "reload_start",
+        &format!("reason={}, force={}, before_url={}", reason_str, is_force, before_url),
+    );
+
+    if let Err(e) = session.reload() {
+        let msg = format!("Session reload failed: {}", e);
+        append_recovery_log(
+            &app,
+            "reload_failed",
+            &format!("reason={}, error={}, before_url={}", reason_str, msg, before_url),
+        );
+        return Err(msg);
+    }
+
+    let mut final_ready = wait_for_chat_ready(&session, None, 15000, true)
+        .await
+        .unwrap_or(false);
+    let mut after_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+    let mut url_matched = is_same_chat_url(&before_url, &after_url);
+
+    if !url_matched && before_url.starts_with("https://") {
+        append_recovery_log(
+            &app,
+            "reload_url_mismatch",
+            &format!(
+                "reason={}, before_url={}, after_url={} (attempting restore)",
+                reason_str, before_url, after_url
+            ),
+        );
+        if let Ok(parsed_url) = before_url.parse::<tauri::Url>() {
+            if session.navigate(parsed_url).is_ok() {
+                final_ready = wait_for_chat_ready(&session, Some(&before_url), 15000, true)
+                    .await
+                    .unwrap_or(false);
+                after_url = session.url().ok().map(|u| u.to_string()).unwrap_or_default();
+                url_matched = is_same_chat_url(&before_url, &after_url);
+            }
+        }
+    }
+
+    let success = final_ready && url_matched;
+    append_recovery_log(
+        &app,
+        if success { "reload_success" } else { "reload_incomplete" },
+        &format!(
+            "reason={}, ready={}, url_matched={}, before_url={}, after_url={}",
+            reason_str, final_ready, url_matched, before_url, after_url
+        ),
+    );
+
+    let res = SessionReloadResult {
+        executed: true,
+        success,
+        reason: reason_str,
+        skipped_reason: None,
+        before_url,
+        after_url,
+        url_matched,
+        ready: final_ready,
+    };
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("session-reloaded", &res);
+    }
+
+    if res.success {
+        PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+    }
+
+    Ok(res)
+}
+
+async fn handle_os_power_resume(app: AppHandle, source: String) {
+    let mut attempt = 0usize;
+    while let Some(delay_ms) = plan_power_resume_retry_delay_ms(attempt) {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if !PENDING_POST_RESUME_RECOVERY.load(Ordering::Acquire) {
+            return;
+        }
+
+        let res = match reload_session_internal(
+            app.clone(),
+            format!("os_power_resume({})", source),
+            false,
+            false,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                append_recovery_log(
+                    &app,
+                    "os_power_resume_retry",
+                    &format!("attempt={}, error={}", attempt + 1, e),
+                );
+                attempt += 1;
+                continue;
+            }
+        };
+
+        if res.success {
+            PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+            return;
+        }
+
+        match res.skipped_reason.as_deref() {
+            // 表示中・下書きあり時は非破壊保護のためリロードせず終了（フラグは保持）
+            Some("session_visible") | Some("session_draft_present") => {
+                return;
+            }
+            // 生成中固着（スリープ中のソケット断）チェック：15秒後にテキスト不変なら固着解除リロード
+            Some("session_generating") => {
+                let Some(session) = app.get_webview_window("session") else {
+                    return;
+                };
+                let before_text = run_bridge_action(
+                    &session,
+                    "get_messages",
+                    &serde_json::json!({ "limit": 5 }),
+                    3000,
+                )
+                .await
+                .ok()
+                .and_then(|v| extract_latest_assistant_text(&v));
+
+                tokio::time::sleep(Duration::from_millis(OS_POWER_RESUME_STALE_GEN_WAIT_MS)).await;
+
+                let is_visible = session.is_visible().unwrap_or(false);
+                let is_minimized = session.is_minimized().unwrap_or(false);
+                let is_focused = session.is_focused().unwrap_or(false);
+                let mcp_pending = mcp_server::has_pending_job();
+                let safety = run_bridge_action(
+                    &session,
+                    "inspect_reload_safety",
+                    &serde_json::json!({}),
+                    3000,
+                )
+                .await
+                .ok();
+                let doc_has_focus = safety
+                    .as_ref()
+                    .and_then(|v| v.get("hasFocus"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let is_foreground_active = is_session_foreground_active(
+                    is_visible,
+                    is_minimized,
+                    is_focused,
+                    doc_has_focus,
+                );
+                let is_generating_after = safety
+                    .as_ref()
+                    .and_then(|v| v.get("isGenerating"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let has_draft = safety
+                    .as_ref()
+                    .and_then(|v| v.get("hasDraft"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let after_text = run_bridge_action(
+                    &session,
+                    "get_messages",
+                    &serde_json::json!({ "limit": 5 }),
+                    3000,
+                )
+                .await
+                .ok()
+                .and_then(|v| extract_latest_assistant_text(&v));
+
+                if is_stale_generating_after_resume(
+                    before_text.as_deref(),
+                    after_text.as_deref(),
+                    is_generating_after,
+                    has_draft,
+                    is_foreground_active,
+                    mcp_pending,
+                ) {
+                    append_recovery_log(
+                        &app,
+                        "os_power_resume_stale_gen_override",
+                        &format!("source={}, retrying reload", source),
+                    );
+                    if let Ok(r2) = reload_session_internal(
+                        app.clone(),
+                        format!("os_power_resume_stale_gen({})", source),
+                        false,
+                        true,
+                    )
+                    .await
+                    {
+                        if r2.success {
+                            PENDING_POST_RESUME_RECOVERY.store(false, Ordering::Release);
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {
+                // Wi-Fi 未復帰・一時ビジー等は次のバックオフで再試行
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn on_os_power_resume_signal(source: &'static str) {
+    let now_ms = now_epoch_ms();
+    let prev_ms = LAST_OS_POWER_RESUME_MS.load(Ordering::Acquire);
+    if !should_accept_power_resume_event(prev_ms, now_ms, OS_POWER_RESUME_DEBOUNCE_MS) {
+        return;
+    }
+    LAST_OS_POWER_RESUME_MS.store(now_ms, Ordering::Release);
+    PENDING_POST_RESUME_RECOVERY.store(true, Ordering::Release);
+
+    if let Some(app) = POWER_RESUME_APP_HANDLE.get().cloned() {
+        append_recovery_log(
+            &app,
+            "os_power_resume",
+            &format!("source={}, debounce_ms={}", source, OS_POWER_RESUME_DEBOUNCE_MS),
+        );
+        tauri::async_runtime::spawn(handle_os_power_resume(app, source.to_string()));
+    }
+}
+
+#[cfg(windows)]
+fn register_os_power_resume_listeners(app: &AppHandle) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Power::{
+        PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
+    };
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+        WM_POWERBROADCAST,
+    };
+
+    const POWER_SUBCLASS_ID: usize = 0x4D55_5345; // "MUSE"
+
+    unsafe extern "system" fn power_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _ref_data: usize,
+    ) -> LRESULT {
+        if msg == WM_POWERBROADCAST {
+            let event = wparam as u32;
+            if event == PBT_APMRESUMEAUTOMATIC {
+                on_os_power_resume_signal("wm_resume_automatic");
+            } else if event == PBT_APMRESUMESUSPEND {
+                on_os_power_resume_signal("wm_resume_suspend");
+            } else if event == PBT_APMSUSPEND {
+                if let Some(app) = POWER_RESUME_APP_HANDLE.get() {
+                    append_recovery_log(app, "os_power_suspend", "source=wm_suspend");
+                }
+            }
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe extern "system" fn power_notify_callback(
+        _context: *const c_void,
+        event_type: u32,
+        _setting: *const c_void,
+    ) -> u32 {
+        if event_type == PBT_APMRESUMEAUTOMATIC {
+            on_os_power_resume_signal("modern_resume_automatic");
+        } else if event_type == PBT_APMRESUMESUSPEND {
+            on_os_power_resume_signal("modern_resume_suspend");
+        }
+        0
+    }
+
+    let _ = POWER_RESUME_APP_HANDLE.set(app.clone());
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let Ok(hwnd) = main_win.hwnd() {
+            unsafe {
+                let _ = SetWindowSubclass(
+                    hwnd.0 as HWND,
+                    Some(power_subclass_proc),
+                    POWER_SUBCLASS_ID,
+                    0,
+                );
+            }
+        }
+    }
+
+    // Modern Standby (S0ix) 向けの電源通知登録（アプリ終了まで常駐）
+    let params = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(power_notify_callback),
+        Context: std::ptr::null_mut(),
+    });
+    let params_ptr = Box::into_raw(params);
+    let mut reg_handle: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        let rc = PowerRegisterSuspendResumeNotification(
+            DEVICE_NOTIFY_CALLBACK,
+            params_ptr as *mut c_void,
+            &mut reg_handle,
+        );
+        if rc != 0 {
+            let _ = Box::from_raw(params_ptr);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn register_os_power_resume_listeners(_app: &AppHandle) {}
+
+#[tauri::command]
+fn drag_window(window: tauri::Window) {
+    let _ = window.start_dragging();
+}
+
+#[tauri::command]
+fn minimize_window(window: tauri::Window) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+fn close_window(app: AppHandle) {
+    app.exit(0);
+}
+
+pub fn parse_stable_semver(tag_or_ver: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = tag_or_ver.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() || stripped.contains('-') || stripped.contains('+') {
+        return None;
+    }
+    let mut parts = stripped.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn normalize_semver_str(tag_or_ver: &str) -> Option<String> {
+    parse_stable_semver(tag_or_ver).map(|(ma, mi, pa)| format!("{}.{}.{}", ma, mi, pa))
+}
+
+pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    match (parse_stable_semver(current), parse_stable_semver(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+fn find_next_tag_block<'a>(xml: &'a str, tag_name: &str) -> Option<(&'a str, &'a str)> {
+    let open_prefix = format!("<{}", tag_name);
+    let close_tag = format!("</{}>", tag_name);
+    let mut search_from = 0usize;
+    while let Some(rel_start) = xml[search_from..].find(&open_prefix) {
+        let start = search_from + rel_start;
+        let after_name = &xml[start + open_prefix.len()..];
+        match after_name.chars().next() {
+            Some(c) if c == '>' || c.is_whitespace() => {
+                let gt_rel = after_name.find('>')?;
+                let content_start = start + open_prefix.len() + gt_rel + 1;
+                if gt_rel > 0 && after_name.as_bytes()[gt_rel - 1] == b'/' {
+                    search_from = content_start;
+                    continue;
+                }
+                let end_rel = xml[content_start..].find(&close_tag)?;
+                let content_end = content_start + end_rel;
+                let rest = &xml[content_end + close_tag.len()..];
+                return Some((&xml[content_start..content_end], rest));
+            }
+            _ => {
+                search_from = start + open_prefix.len();
+            }
+        }
+    }
+    None
+}
+
+fn is_prerelease_or_build_semver(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if let Some((base, _)) = trimmed.split_once(['-', '+']) {
+        parse_stable_semver(base).is_some()
+    } else {
+        false
+    }
+}
+
+pub fn extract_latest_stable_version_from_atom(atom_xml: &str) -> Option<String> {
+    let mut best: Option<(u64, u64, u64)> = None;
+    let mut rest = atom_xml;
+
+    while let Some((entry, next_rest)) = find_next_tag_block(rest, "entry") {
+        rest = next_rest;
+
+        // 1) /releases/tag/ の直後から " / ? / < / / まで
+        let tag_cand = entry.find("/releases/tag/").map(|idx| {
+            let after = &entry[idx + "/releases/tag/".len()..];
+            let end = after
+                .find(|c: char| matches!(c, '"' | '\'' | '?' | '<' | '/') || c.is_whitespace())
+                .unwrap_or(after.len());
+            after[..end].trim()
+        });
+        if let Some(cand) = tag_cand {
+            if let Some(ver) = parse_stable_semver(cand) {
+                best = Some(best.map_or(ver, |b| b.max(ver)));
+                continue;
+            }
+            if is_prerelease_or_build_semver(cand) {
+                continue;
+            }
+        }
+
+        // 2) <id> タグ内の最後の / から </id> まで
+        let id_cand = find_next_tag_block(entry, "id").and_then(|(id_inner, _)| {
+            id_inner.rfind('/').map(|pos| id_inner[pos + 1..].trim())
+        });
+        if let Some(cand) = id_cand {
+            if let Some(ver) = parse_stable_semver(cand) {
+                best = Some(best.map_or(ver, |b| b.max(ver)));
+                continue;
+            }
+            if is_prerelease_or_build_semver(cand) {
+                continue;
+            }
+        }
+
+        // 3) <title> タグ内の最初の空白までのトークン
+        let title_cand = find_next_tag_block(entry, "title")
+            .and_then(|(title_inner, _)| title_inner.trim().split_whitespace().next());
+        if let Some(cand) = title_cand {
+            if let Some(ver) = parse_stable_semver(cand) {
+                best = Some(best.map_or(ver, |b| b.max(ver)));
+            }
+        }
+    }
+
+    best.map(|(ma, mi, pa)| format!("{}.{}.{}", ma, mi, pa))
+}
+
+pub fn evaluate_update_status(
+    cfg: &GadgetConfig,
+    current_version: &str,
+    now_epoch: i64,
+) -> UpdateCheckResponse {
+    let cur_norm = normalize_semver_str(current_version).unwrap_or_else(|| {
+        let trimmed = current_version.trim();
+        trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed)
+            .to_string()
+    });
+    let latest_norm = cfg
+        .update_latest_version
+        .as_deref()
+        .and_then(normalize_semver_str);
+    let update_available = latest_norm
+        .as_deref()
+        .map(|lat| is_newer_semver(&cur_norm, lat))
+        .unwrap_or(false);
+
+    let (show_badge, show_bubble) = if !cfg.update_notify_enabled || !update_available {
+        (false, false)
+    } else {
+        let notified_norm = cfg
+            .update_notified_version
+            .as_deref()
+            .and_then(normalize_semver_str);
+        let skipped_norm = cfg
+            .update_skipped_version
+            .as_deref()
+            .and_then(normalize_semver_str);
+        let notified_same = latest_norm.is_some() && notified_norm == latest_norm;
+        let skipped_same = latest_norm.is_some() && skipped_norm == latest_norm;
+        let snoozed = cfg
+            .update_snooze_until_epoch
+            .map(|u| now_epoch < u)
+            .unwrap_or(false);
+        (true, !notified_same && !skipped_same && !snoozed)
+    };
+
+    UpdateCheckResponse {
+        update_available,
+        current_version: cur_norm,
+        latest_version: latest_norm,
+        show_badge,
+        show_bubble,
+        distribution_url: RELEASE_DISTRIBUTION_URL.to_string(),
+        notify_enabled: cfg.update_notify_enabled,
+    }
+}
+
+fn should_fetch_update(
+    cfg: &GadgetConfig,
+    force_check: Option<bool>,
+    now_epoch: i64,
+    last_attempt_epoch: i64,
+) -> bool {
+    if !cfg.update_notify_enabled {
+        return false;
+    }
+    if force_check == Some(true) {
+        return true;
+    }
+    let elapsed_ok = cfg
+        .update_last_checked_epoch
+        .map(|last| now_epoch.saturating_sub(last) >= UPDATE_CHECK_INTERVAL_SEC)
+        .unwrap_or(true);
+    let cooldown_ok = last_attempt_epoch <= 0
+        || now_epoch.saturating_sub(last_attempt_epoch) >= UPDATE_RETRY_COOLDOWN_SEC;
+    elapsed_ok && cooldown_ok
+}
+
+fn apply_update_notification_action_to_config(
+    cfg: &mut GadgetConfig,
+    action: &str,
+    version: Option<&str>,
+    now_epoch: i64,
+) {
+    let target_ver = version
+        .and_then(normalize_semver_str)
+        .or_else(|| cfg.update_latest_version.as_deref().and_then(normalize_semver_str));
+
+    match action {
+        "shown" | "dismiss" | "open" => {
+            if let Some(v) = target_ver {
+                cfg.update_notified_version = Some(v);
+            }
+        }
+        "skip" => {
+            if let Some(v) = target_ver {
+                cfg.update_notified_version = Some(v.clone());
+                cfg.update_skipped_version = Some(v);
+            }
+        }
+        "snooze" => {
+            cfg.update_snooze_until_epoch = Some(now_epoch + UPDATE_SNOOZE_DURATION_SEC);
+            if let Some(ref tv) = target_ver {
+                if cfg
+                    .update_notified_version
+                    .as_deref()
+                    .and_then(normalize_semver_str)
+                    .as_deref()
+                    == Some(tv.as_str())
+                {
+                    cfg.update_notified_version = None;
+                }
+                if cfg
+                    .update_skipped_version
+                    .as_deref()
+                    .and_then(normalize_semver_str)
+                    .as_deref()
+                    == Some(tv.as_str())
+                {
+                    cfg.update_skipped_version = None;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fetch_releases_atom_xml() -> Result<String, String> {
+    let mut cmd = std::process::Command::new("curl.exe");
+    cmd.args(["-sSL", "--max-time", "10", RELEASES_ATOM_URL]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to execute curl.exe: {}", e))?;
+    if !output.status.success() {
+        return Err(format!("curl.exe exited with status: {}", output.status));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|e| format!("Invalid UTF-8 in releases atom response: {}", e))
+}
+
+#[tauri::command]
+async fn check_for_app_update(
+    app: AppHandle,
+    force_check: Option<bool>,
+) -> Result<UpdateCheckResponse, String> {
+    let now_epoch = chrono::Utc::now().timestamp();
+    let mut cfg = load_config_internal(&app);
+    let last_attempt = LAST_UPDATE_ATTEMPT_EPOCH.load(Ordering::Relaxed);
+
+    if should_fetch_update(&cfg, force_check, now_epoch, last_attempt) {
+        LAST_UPDATE_ATTEMPT_EPOCH.store(now_epoch, Ordering::SeqCst);
+        if let Ok(Ok(xml)) = tokio::task::spawn_blocking(fetch_releases_atom_xml).await {
+            if let Some(latest_ver) = extract_latest_stable_version_from_atom(&xml) {
+                let checked_epoch = chrono::Utc::now().timestamp();
+                cfg = update_config_internal(&app, |c| {
+                    c.update_last_checked_epoch = Some(checked_epoch);
+                    c.update_latest_version = Some(latest_ver);
+                });
+                return Ok(evaluate_update_status(
+                    &cfg,
+                    env!("CARGO_PKG_VERSION"),
+                    checked_epoch,
+                ));
+            }
+        }
+        cfg = load_config_internal(&app);
+    }
+
+    Ok(evaluate_update_status(
+        &cfg,
+        env!("CARGO_PKG_VERSION"),
+        now_epoch,
+    ))
+}
+
+#[tauri::command]
+async fn handle_update_notification_action(
+    app: AppHandle,
+    action: String,
+    version: Option<String>,
+) -> Result<UpdateCheckResponse, String> {
+    let now_epoch = chrono::Utc::now().timestamp();
+    let cfg = update_config_internal(&app, |c| {
+        apply_update_notification_action_to_config(c, &action, version.as_deref(), now_epoch);
+    });
+    if action == "open" {
+        spawn_open_external_url(&app, "open_release_distribution_url", RELEASE_DISTRIBUTION_URL);
+    }
+    Ok(evaluate_update_status(
+        &cfg,
+        env!("CARGO_PKG_VERSION"),
+        now_epoch,
+    ))
+}
+
+#[tauri::command]
+async fn open_release_page(app: AppHandle) -> Result<(), String> {
+    spawn_open_external_url(&app, "open_release_distribution_url", RELEASE_DISTRIBUTION_URL);
+    Ok(())
+}
+
+const STT_BRIDGE_DOWNLOAD_URL: &str = "https://mowthow-works.com/local-stt-bridge/";
+const TTS_BRIDGE_DOWNLOAD_URL: &str = "https://mowthow-works.com/local-tts-bridge/";
+
+#[tauri::command]
+async fn open_stt_bridge_download_page(app: AppHandle) -> Result<(), String> {
+    spawn_open_external_url(&app, "open_stt_bridge_download_page", STT_BRIDGE_DOWNLOAD_URL);
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_tts_bridge_download_page(app: AppHandle) -> Result<(), String> {
+    spawn_open_external_url(&app, "open_tts_bridge_download_page", TTS_BRIDGE_DOWNLOAD_URL);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_update_notify_enabled(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<UpdateCheckResponse, String> {
+    let now_epoch = chrono::Utc::now().timestamp();
+    let cfg = update_config_internal(&app, |c| {
+        c.update_notify_enabled = enabled;
+    });
+    let status = evaluate_update_status(&cfg, env!("CARGO_PKG_VERSION"), now_epoch);
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("update-notify-config-changed", &status);
+    }
+    Ok(status)
+}
+
+const TTS_DEFAULT_TIMEOUT_SEC: u64 = 30;
+const TTS_MIN_TIMEOUT_SEC: u64 = 2;
+const TTS_MAX_TIMEOUT_SEC: u64 = 60;
+
+fn validate_tts_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("TTS endpoint URL is empty".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid TTS endpoint URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Unsupported TTS endpoint URL scheme: {}",
+                other
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err("TTS endpoint URL must include a host".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+fn clamp_tts_timeout_sec(timeout_sec: Option<u64>) -> u64 {
+    timeout_sec
+        .unwrap_or(TTS_DEFAULT_TIMEOUT_SEC)
+        .clamp(TTS_MIN_TIMEOUT_SEC, TTS_MAX_TIMEOUT_SEC)
+}
+
+fn detect_audio_mime_type(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return "audio/wav";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return "audio/ogg";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        return "audio/flac";
+    }
+    "audio/mpeg"
+}
+
+fn fetch_tts_audio_bytes(endpoint_url: &str, text: &str, timeout_sec: u64) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("curl.exe");
+    cmd.args([
+        "-sS",
+        "-f",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        &timeout_sec.to_string(),
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: text/plain; charset=utf-8",
+        "--data-binary",
+        "@-",
+        endpoint_url,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn curl.exe for TTS: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("Failed to write TTS text to stdin: {}", e))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to wait for curl.exe TTS response: {}", e))?;
+
+    if !output.status.success() {
+        let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr_msg.is_empty() {
+            format!("TTS request failed with status {}", output.status)
+        } else {
+            format!("TTS request failed: {}", stderr_msg)
+        });
+    }
+
+    if output.stdout.is_empty() {
+        return Err("TTS server returned empty audio body".to_string());
+    }
+
+    Ok(output.stdout)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TtsHealthResponse {
+    pub state: String, // "ready" | "starting" | "engine_not_ready" | "offline" | "error"
+    pub http_status: u16,
+    pub backend: Option<String>,
+    pub backend_ready: Option<bool>,
+    pub irodori_loaded: Option<bool>,
+    pub backend_error: Option<String>,
+    pub version: Option<String>,
+    pub message: String,
+}
+
+fn normalize_tts_base_url(raw: &str) -> Result<String, String> {
+    let valid = validate_tts_endpoint_url(raw)?;
+    let mut base = valid.trim_end_matches('/').to_string();
+    for suffix in ["/tts", "/health"] {
+        if base.ends_with(suffix) {
+            base = base[..base.len() - suffix.len()]
+                .trim_end_matches('/')
+                .to_string();
+        }
+    }
+    Ok(base)
+}
+
+fn parse_tts_health_response(http_code: u16, body: &str) -> TtsHealthResponse {
+    let parsed_json = serde_json::from_str::<serde_json::Value>(body).ok();
+    let backend = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("backend"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let backend_ready = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("backend_ready"))
+        .and_then(|v| v.as_bool());
+    let irodori_loaded = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("irodori_loaded"))
+        .and_then(|v| v.as_bool());
+    let backend_error = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("backend_error"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let version = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("version"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    if http_code == 200 {
+        let status_ok = parsed_json
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("ready"))
+            .unwrap_or(false);
+        if !status_ok {
+            return TtsHealthResponse {
+                state: "error".to_string(),
+                http_status: 200,
+                backend,
+                backend_ready,
+                irodori_loaded,
+                backend_error,
+                version,
+                message: "別サービスが応答しています（LocalTTSBridge の応答形式ではありません）"
+                    .to_string(),
+            };
+        }
+
+        if backend_ready == Some(false) {
+            let reason = backend_error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("音声エンジンが未起動または未導入です");
+            let message = format!(
+                "エンジン未準備（{}）。LocalTTSBridge のトレイメニューから導入ウィザード／エンジン設定を確認してください",
+                reason
+            );
+            return TtsHealthResponse {
+                state: "engine_not_ready".to_string(),
+                http_status: 200,
+                backend,
+                backend_ready,
+                irodori_loaded,
+                backend_error,
+                version,
+                message,
+            };
+        }
+
+        if backend.as_deref() == Some("irodori") && irodori_loaded == Some(false) {
+            return TtsHealthResponse {
+                state: "starting".to_string(),
+                http_status: 200,
+                backend,
+                backend_ready,
+                irodori_loaded,
+                backend_error,
+                version,
+                message: "準備中（Irodori-TTS モデルを読み込み中です。しばらくしてから再検出してください）"
+                    .to_string(),
+            };
+        }
+
+        let detail = match (&backend, backend_ready) {
+            (Some(b), Some(true)) => format!("稼働中 (backend: {})", b),
+            (Some(b), None) => format!(
+                "ブリッジ検出 (backend: {} / 外部接続状態はテスト再生で確認してください)",
+                b
+            ),
+            (None, Some(true)) => "稼働中".to_string(),
+            (None, None) => "ブリッジ検出（テスト再生で音声を確認してください）".to_string(),
+            _ => "稼働中".to_string(),
+        };
+        return TtsHealthResponse {
+            state: "ready".to_string(),
+            http_status: 200,
+            backend,
+            backend_ready,
+            irodori_loaded,
+            backend_error,
+            version,
+            message: detail,
+        };
+    }
+
+    if http_code == 0 {
+        return TtsHealthResponse {
+            state: "offline".to_string(),
+            http_status: 0,
+            backend: None,
+            backend_ready: None,
+            irodori_loaded: None,
+            backend_error: None,
+            version: None,
+            message: "未検出（LocalTTSBridge が応答していません）".to_string(),
+        };
+    }
+
+    TtsHealthResponse {
+        state: "error".to_string(),
+        http_status: http_code,
+        backend,
+        backend_ready,
+        irodori_loaded,
+        backend_error,
+        version,
+        message: format!(
+            "TTS ブリッジから異常な応答が返りました（HTTP {}）",
+            http_code
+        ),
+    }
+}
+
+fn fetch_tts_health(base_url: &str, timeout_sec: u64) -> TtsHealthResponse {
+    let health_url = format!("{}/health", base_url);
+    let max_t = timeout_sec.min(10).max(3).to_string();
+    let args = vec![
+        "-sS".to_string(),
+        "--connect-timeout".to_string(),
+        "3".to_string(),
+        "--max-time".to_string(),
+        max_t,
+        "-w".to_string(),
+        format!("{}{}", STT_HTTP_MARKER, "%{http_code}"),
+        health_url,
+    ];
+    let child = match spawn_curl_with_no_window(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            return TtsHealthResponse {
+                state: "error".to_string(),
+                http_status: 0,
+                backend: None,
+                backend_ready: None,
+                irodori_loaded: None,
+                backend_error: None,
+                version: None,
+                message: e,
+            };
+        }
+    };
+    match child.wait_with_output() {
+        Ok(output) => {
+            let (body, code) = split_curl_body_and_code(&output.stdout);
+            if code == 0 {
+                return TtsHealthResponse {
+                    state: "offline".to_string(),
+                    http_status: 0,
+                    backend: None,
+                    backend_ready: None,
+                    irodori_loaded: None,
+                    backend_error: None,
+                    version: None,
+                    message: "未検出（LocalTTSBridge が応答していません）".to_string(),
+                };
+            }
+            parse_tts_health_response(code, &body)
+        }
+        Err(e) => TtsHealthResponse {
+            state: "error".to_string(),
+            http_status: 0,
+            backend: None,
+            backend_ready: None,
+            irodori_loaded: None,
+            backend_error: None,
+            version: None,
+            message: format!("接続確認に失敗しました: {}", e),
+        },
+    }
+}
+
+#[tauri::command]
+async fn check_tts_bridge_health(
+    endpoint_url: String,
+    timeout_sec: Option<u64>,
+) -> Result<TtsHealthResponse, String> {
+    let base_url = normalize_tts_base_url(&endpoint_url)?;
+    let timeout = clamp_tts_timeout_sec(timeout_sec);
+    tokio::task::spawn_blocking(move || fetch_tts_health(&base_url, timeout))
+        .await
+        .map_err(|e| format!("TTS health task failed: {}", e))
+}
+
+#[tauri::command]
+async fn synthesize_tts_audio(
+    text: String,
+    endpoint_url: String,
+    timeout_sec: Option<u64>,
+) -> Result<String, String> {
+    let clean_text = text.trim().to_string();
+    if clean_text.is_empty() {
+        return Err("TTS text is empty".to_string());
+    }
+    let valid_url = validate_tts_endpoint_url(&endpoint_url)?;
+    let timeout = clamp_tts_timeout_sec(timeout_sec);
+
+    let audio_bytes = tokio::task::spawn_blocking(move || {
+        fetch_tts_audio_bytes(&valid_url, &clean_text, timeout)
+    })
+    .await
+    .map_err(|e| format!("TTS worker task failed: {}", e))??;
+
+    let mime = detect_audio_mime_type(&audio_bytes);
+    Ok(format!(
+        "data:{};base64,{}",
+        mime,
+        BASE64_STANDARD.encode(&audio_bytes)
+    ))
+}
+
+const STT_DEFAULT_TIMEOUT_SEC: u64 = 30;
+const STT_MIN_TIMEOUT_SEC: u64 = 5;
+const STT_MAX_TIMEOUT_SEC: u64 = 120;
+const STT_MAX_WAV_BYTES: usize = 20 * 1024 * 1024;
+const STT_HTTP_MARKER: &str = "\n__STT_HTTP_CODE__:";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SttHealthResponse {
+    pub state: String, // "ready" | "starting" | "offline" | "error"
+    pub http_status: u16,
+    pub model: Option<String>,
+    pub device: Option<String>,
+    pub compute_type: Option<String>,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SttTranscribeResponse {
+    pub text: String,
+    pub language: String,
+    pub duration_sec: Option<f64>,
+}
+
+fn normalize_stt_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("STT endpoint URL is empty".to_string());
+    }
+    let mut parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid STT endpoint URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Unsupported STT endpoint URL scheme: {}",
+                other
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err("STT endpoint URL must include a host".to_string());
+    }
+    let path = parsed.path().trim_end_matches('/').to_string();
+    let base_path = if let Some(stripped) = path.strip_suffix("/stt") {
+        stripped.to_string()
+    } else if let Some(stripped) = path.strip_suffix("/health") {
+        stripped.to_string()
+    } else {
+        path
+    };
+    parsed.set_path(&base_path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.to_string().trim_end_matches('/').to_string())
+}
+
+fn clamp_stt_timeout_sec(timeout_sec: Option<u64>) -> u64 {
+    timeout_sec
+        .unwrap_or(STT_DEFAULT_TIMEOUT_SEC)
+        .clamp(STT_MIN_TIMEOUT_SEC, STT_MAX_TIMEOUT_SEC)
+}
+
+fn validate_wav_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 44 {
+        return Err("録音データが短すぎるか不正な WAV 形式です".to_string());
+    }
+    if bytes.len() > STT_MAX_WAV_BYTES {
+        return Err("録音データのサイズが上限 (20MB) を超えています".to_string());
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("WAV ヘッダ (RIFF/WAVE) が不正です".to_string());
+    }
+    Ok(())
+}
+
+fn split_curl_body_and_code(stdout: &[u8]) -> (String, u16) {
+    let text = String::from_utf8_lossy(stdout);
+    if let Some(pos) = text.rfind(STT_HTTP_MARKER) {
+        let body = text[..pos].trim().to_string();
+        let code_str = text[pos + STT_HTTP_MARKER.len()..].trim();
+        let code = code_str.parse::<u16>().unwrap_or(0);
+        return (body, code);
+    }
+    (text.trim().to_string(), 0)
+}
+
+fn parse_stt_health_response(http_code: u16, body: &str) -> SttHealthResponse {
+    let parsed_json = serde_json::from_str::<serde_json::Value>(body).ok();
+    let model = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let device = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("device"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let compute_type = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("compute_type"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    if http_code == 200 {
+        let status_ok = parsed_json
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("ready"))
+            .unwrap_or(false);
+        if status_ok {
+            let detail = match (&model, &device) {
+                (Some(m), Some(d)) => format!("稼働中 (model: {}, device: {})", m, d),
+                _ => "稼働中".to_string(),
+            };
+            return SttHealthResponse {
+                state: "ready".to_string(),
+                http_status: 200,
+                model,
+                device,
+                compute_type,
+                message: detail,
+            };
+        }
+        return SttHealthResponse {
+            state: "error".to_string(),
+            http_status: 200,
+            model,
+            device,
+            compute_type,
+            message: "別サービスが応答しています（STTBridge の応答形式ではありません）".to_string(),
+        };
+    }
+
+    if http_code == 503 {
+        let phase = parsed_json
+            .as_ref()
+            .and_then(|v| v.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let message = match phase {
+            "downloading" => "起動中（音声認識モデルをダウンロード中です。初回は約480MBのため数分かかります）".to_string(),
+            "loading" => "起動中（音声認識モデルを読み込み中です）".to_string(),
+            "warming_up" => "起動中（ウォームアップ中です。完了まで約60秒ほどお待ちください）".to_string(),
+            _ => "起動中（モデル読み込みまたはウォームアップ中です。約1分後に再検出してください）".to_string(),
+        };
+        return SttHealthResponse {
+            state: "starting".to_string(),
+            http_status: 503,
+            model,
+            device,
+            compute_type,
+            message,
+        };
+    }
+
+    if http_code == 0 {
+        return SttHealthResponse {
+            state: "offline".to_string(),
+            http_status: 0,
+            model: None,
+            device: None,
+            compute_type: None,
+            message: "未検出（LocalSTTBridge が応答していません）".to_string(),
+        };
+    }
+
+    SttHealthResponse {
+        state: "error".to_string(),
+        http_status: http_code,
+        model,
+        device,
+        compute_type,
+        message: format!("エラー応答 (HTTP {})", http_code),
+    }
+}
+
+fn parse_stt_transcribe_response(
+    http_code: u16,
+    body: &str,
+) -> Result<SttTranscribeResponse, String> {
+    if http_code == 200 {
+        let val: serde_json::Value = serde_json::from_str(body)
+            .map_err(|e| format!("STTBridge の応答 JSON 解析に失敗しました: {}", e))?;
+        let text = val
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let language = val
+            .get("language")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ja")
+            .to_string();
+        let duration_sec = val.get("duration_sec").and_then(|v| v.as_f64());
+        return Ok(SttTranscribeResponse {
+            text,
+            language,
+            duration_sec,
+        });
+    }
+
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .or_else(|| v.get("detail"))
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| body.trim().to_string());
+
+    if http_code == 503 {
+        return Err("STTBridge が起動準備中（ウォームアップ中）です。しばらく待ってから再試行してください。".to_string());
+    }
+    if http_code == 400 {
+        return Err(if detail.is_empty() {
+            "音声データ形式エラー (HTTP 400)".to_string()
+        } else {
+            format!("音声データエラー: {}", detail)
+        });
+    }
+    Err(if detail.is_empty() {
+        format!("STTBridge 認識エラー (HTTP {})", http_code)
+    } else {
+        format!("STTBridge 認識エラー (HTTP {}): {}", http_code, detail)
+    })
+}
+
+fn spawn_curl_with_no_window(args: &[String]) -> Result<std::process::Child, String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to spawn curl.exe for STT: {}", e))
+}
+
+fn fetch_stt_health(base_url: &str, timeout_sec: u64) -> SttHealthResponse {
+    let health_url = format!("{}/health", base_url);
+    let max_t = timeout_sec.min(10).max(3).to_string();
+    let args = vec![
+        "-sS".to_string(),
+        "--connect-timeout".to_string(),
+        "3".to_string(),
+        "--max-time".to_string(),
+        max_t,
+        "-w".to_string(),
+        format!("{}{}", STT_HTTP_MARKER, "%{http_code}"),
+        health_url,
+    ];
+    let child = match spawn_curl_with_no_window(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            return SttHealthResponse {
+                state: "error".to_string(),
+                http_status: 0,
+                model: None,
+                device: None,
+                compute_type: None,
+                message: e,
+            };
+        }
+    };
+    match child.wait_with_output() {
+        Ok(output) => {
+            let (body, code) = split_curl_body_and_code(&output.stdout);
+            if code == 0 {
+                return SttHealthResponse {
+                    state: "offline".to_string(),
+                    http_status: 0,
+                    model: None,
+                    device: None,
+                    compute_type: None,
+                    message: "未接続（STTBridge が未起動または未導入です）".to_string(),
+                };
+            }
+            parse_stt_health_response(code, &body)
+        }
+        Err(e) => SttHealthResponse {
+            state: "error".to_string(),
+            http_status: 0,
+            model: None,
+            device: None,
+            compute_type: None,
+            message: format!("接続確認に失敗しました: {}", e),
+        },
+    }
+}
+
+fn post_stt_wav_bytes(
+    base_url: &str,
+    wav_bytes: &[u8],
+    timeout_sec: u64,
+) -> Result<SttTranscribeResponse, String> {
+    use std::io::Write;
+    let stt_url = format!("{}/stt", base_url);
+    let args = vec![
+        "-sS".to_string(),
+        "--connect-timeout".to_string(),
+        "3".to_string(),
+        "--max-time".to_string(),
+        timeout_sec.to_string(),
+        "-X".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        "Content-Type: audio/wav".to_string(),
+        "--data-binary".to_string(),
+        "@-".to_string(),
+        "-w".to_string(),
+        format!("{}{}", STT_HTTP_MARKER, "%{http_code}"),
+        stt_url,
+    ];
+
+    let mut child = spawn_curl_with_no_window(&args)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(wav_bytes)
+            .map_err(|e| format!("音声データの送信に失敗しました: {}", e))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("STTBridge 応答待機に失敗しました: {}", e))?;
+
+    let (body, code) = split_curl_body_and_code(&output.stdout);
+    if code == 0 {
+        let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr_msg.to_ascii_lowercase().contains("timed out")
+            || stderr_msg.contains("28")
+        {
+            return Err(format!(
+                "STTBridge への認識リクエストがタイムアウトしました（{}秒）",
+                timeout_sec
+            ));
+        }
+        return Err("STTBridge に接続できませんでした（未起動または URL 不正の可能性があります）".to_string());
+    }
+
+    parse_stt_transcribe_response(code, &body)
+}
+
+#[tauri::command]
+async fn check_stt_bridge_health(
+    endpoint_url: String,
+    timeout_sec: Option<u64>,
+) -> Result<SttHealthResponse, String> {
+    let base_url = normalize_stt_base_url(&endpoint_url)?;
+    let timeout = clamp_stt_timeout_sec(timeout_sec);
+    tokio::task::spawn_blocking(move || fetch_stt_health(&base_url, timeout))
+        .await
+        .map_err(|e| format!("STT health task failed: {}", e))
+}
+
+#[tauri::command]
+async fn transcribe_stt_audio(
+    wav_base64: String,
+    endpoint_url: String,
+    timeout_sec: Option<u64>,
+) -> Result<SttTranscribeResponse, String> {
+    let base_url = normalize_stt_base_url(&endpoint_url)?;
+    let timeout = clamp_stt_timeout_sec(timeout_sec);
+    let clean_b64 = wav_base64
+        .trim()
+        .strip_prefix("data:audio/wav;base64,")
+        .unwrap_or(wav_base64.trim());
+    let wav_bytes = BASE64_STANDARD
+        .decode(clean_b64)
+        .map_err(|e| format!("WAV Base64 デコードに失敗しました: {}", e))?;
+    validate_wav_bytes(&wav_bytes)?;
+
+    tokio::task::spawn_blocking(move || post_stt_wav_bytes(&base_url, &wav_bytes, timeout))
+        .await
+        .map_err(|e| format!("STT worker task failed: {}", e))?
+}
+
+#[tauri::command]
+fn get_mcp_status(app: AppHandle) -> Result<mcp_server::McpServerStatus, String> {
+    Ok(mcp_server::get_status(&app))
+}
+
+#[tauri::command]
+async fn update_mcp_config(
+    app: AppHandle,
+    enabled: bool,
+    port: u16,
+) -> Result<mcp_server::McpServerStatus, String> {
+    if port < 1024 {
+        return Err("ポート番号は 1024〜65535 の範囲で指定してください。".to_string());
+    }
+    let current = load_config_internal(&app);
+    let token = if enabled
+        && current
+            .mcp_auth_token
+            .as_deref()
+            .map(|t| t.trim().is_empty())
+            .unwrap_or(true)
+    {
+        mcp_server::generate_auth_token()
+    } else {
+        current.mcp_auth_token.unwrap_or_default()
+    };
+
+    let updated = update_config_internal(&app, |cfg| {
+        cfg.mcp_enabled = enabled;
+        cfg.mcp_port = port;
+        if !token.is_empty() {
+            cfg.mcp_auth_token = Some(token.clone());
+        }
+    });
+
+    Ok(mcp_server::apply_config(
+        &app,
+        updated.mcp_enabled,
+        updated.mcp_port,
+        updated.mcp_auth_token,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn regenerate_mcp_token(app: AppHandle) -> Result<mcp_server::McpServerStatus, String> {
+    let new_token = mcp_server::generate_auth_token();
+    let updated = update_config_internal(&app, |cfg| {
+        cfg.mcp_auth_token = Some(new_token.clone());
+    });
+
+    Ok(mcp_server::apply_config(
+        &app,
+        updated.mcp_enabled,
+        updated.mcp_port,
+        updated.mcp_auth_token,
+    )
+    .await)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutostartReconcilePlan {
+    desired_enabled: bool,
+    should_save_config: bool,
+    should_apply_os: bool,
+}
+
+fn plan_autostart_reconciliation(saved: Option<bool>, os_enabled: bool) -> AutostartReconcilePlan {
+    match saved {
+        None => AutostartReconcilePlan {
+            desired_enabled: os_enabled,
+            should_save_config: true,
+            should_apply_os: false,
+        },
+        Some(desired) => AutostartReconcilePlan {
+            desired_enabled: desired,
+            should_save_config: false,
+            should_apply_os: desired != os_enabled,
+        },
+    }
+}
+
+fn sync_autostart_on_startup(app: &AppHandle) -> bool {
+    let config = load_config_internal(app);
+    let autolaunch = app.autolaunch();
+    let os_enabled = autolaunch.is_enabled().unwrap_or(false);
+    let plan = plan_autostart_reconciliation(config.autostart_enabled, os_enabled);
+
+    if plan.should_save_config {
+        update_config_internal(app, |cfg| {
+            cfg.autostart_enabled = Some(plan.desired_enabled);
+        });
+    }
+
+    if plan.should_apply_os {
+        let apply_res = if plan.desired_enabled {
+            autolaunch.enable()
+        } else {
+            autolaunch.disable()
+        };
+        append_recovery_log(
+            app,
+            "autostart_reconcile",
+            &format!(
+                "saved={:?}, os_enabled={}, desired={}, ok={}",
+                config.autostart_enabled,
+                os_enabled,
+                plan.desired_enabled,
+                apply_res.is_ok()
+            ),
+        );
+        if apply_res.is_ok() {
+            return plan.desired_enabled;
+        }
+        return os_enabled;
+    }
+
+    plan.desired_enabled
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
+        .setup(|app| {
+            let handle = app.handle();
+
+            // 初期設定ファイル（setting.json / quotes.json）の自動シード配置
+            ensure_avatar_seeds(handle);
+
+            // OS 電源イベント（スリープ復帰・Modern Standby）検知リスナーを登録 (Issue #92)
+            register_os_power_resume_listeners(handle);
+
+            // システムトレイの初期化
+            let toggle_app = MenuItem::with_id(handle, "toggle_app", "セッション画面 ⇄ マスコット (Ctrl+Shift+G)", true, None::<&str>)?;
+            let open_session = MenuItem::with_id(handle, "open_session", "セッション画面を開く (公式UI)", true, None::<&str>)?;
+            let reload_session_item = MenuItem::with_id(handle, "reload_session", "セッションを再読み込み", true, None::<&str>)?;
+            let item_settings = MenuItem::with_id(handle, "open_settings", "設定...", true, None::<&str>)?;
+            let item_open_mascot_devtools = MenuItem::with_id(handle, "open_mascot_devtools", "マスコットの開発者ツールを開く", true, None::<&str>)?;
+            let item_open_session_devtools = MenuItem::with_id(handle, "open_devtools", "セッションの開発者ツールを開く", true, None::<&str>)?;
+            let toggle_mascot = MenuItem::with_id(handle, "toggle_mascot", "マスコットモード (アバター単体)", true, None::<&str>)?;
+            let item_reset_pos = MenuItem::with_id(handle, "reset_mascot_pos", "マスコット位置を初期位置に戻す", true, None::<&str>)?;
+
+            // スタートアップ自動起動の初期化・永続化同期 (Issue #22, #53)
+            let is_autostart = sync_autostart_on_startup(handle);
+            let item_autostart = CheckMenuItem::with_id(
+                handle,
+                "toggle_autostart",
+                "Windows起動時に自動起動",
+                true,
+                is_autostart,
+                None::<&str>,
+            )?;
+            let item_autostart_clone = item_autostart.clone();
+
+            // 効果音（SE）の初期化 (Issue #24)
+            let initial_sound_enabled = load_plugin_configs_internal(handle)
+                .setting
+                .get("sound_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let item_sound = CheckMenuItem::with_id(
+                handle,
+                "toggle_sound",
+                "効果音（SE）を鳴らす",
+                true,
+                initial_sound_enabled,
+                None::<&str>,
+            )?;
+            let item_sound_clone = item_sound.clone();
+
+            // マスコットの表示サイズ設定 (Issue #25)
+            let cur_scale = load_config_internal(handle).mascot_scale;
+            let item_scale_large = CheckMenuItem::with_id(
+                handle,
+                "scale_large",
+                "大 (125%)",
+                true,
+                cur_scale == "large",
+                None::<&str>,
+            )?;
+            let item_scale_standard = CheckMenuItem::with_id(
+                handle,
+                "scale_standard",
+                "標準 (100%)",
+                true,
+                cur_scale == "standard" || (cur_scale != "large" && cur_scale != "small"),
+                None::<&str>,
+            )?;
+            let item_scale_small = CheckMenuItem::with_id(
+                handle,
+                "scale_small",
+                "小 (80%)",
+                true,
+                cur_scale == "small",
+                None::<&str>,
+            )?;
+
+            let item_scale_large_clone = item_scale_large.clone();
+            let item_scale_standard_clone = item_scale_standard.clone();
+            let item_scale_small_clone = item_scale_small.clone();
+
+            let sub_mascot_size = Submenu::with_items(
+                handle,
+                "マスコット表示サイズ",
+                true,
+                &[&item_scale_large, &item_scale_standard, &item_scale_small],
+            )?;
+
+            let open_browser = MenuItem::with_id(handle, "open_browser", "ブラウザで Gemini を開く", true, None::<&str>)?;
+            let quit = MenuItem::with_id(handle, "quit", "終了", true, None::<&str>)?;
+
+            let menu = Menu::with_items(
+                handle,
+                &[
+                    &toggle_app,
+                    &open_session,
+                    &reload_session_item,
+                    &item_settings,
+                    &item_open_mascot_devtools,
+                    &item_open_session_devtools,
+                    &toggle_mascot,
+                    &item_reset_pos,
+                    &sub_mascot_size,
+                    &item_autostart,
+                    &item_sound,
+                    &open_browser,
+                    &quit,
+                ],
+            )?;
+
+            let _tray = TrayIconBuilder::new()
+                .icon(tauri::include_image!("icons/128x128.png"))
+                .menu(&menu)
+                .tooltip("Desktop Mascot for Gemini")
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "toggle_app" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = toggle_minimize_restore(app_clone).await;
+                        });
+                    }
+                    "open_session" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = open_or_show_session(app_clone).await;
+                        });
+                    }
+                    "reload_session" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = reload_session(app_clone, Some("manual_tray".to_string()), Some(true)).await;
+                        });
+                    }
+                    "open_settings" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = open_settings_window(app_clone).await;
+                        });
+                    }
+                    "open_mascot_devtools" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = open_mascot_devtools(app_clone).await;
+                        });
+                    }
+                    "open_devtools" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = open_session_devtools(app_clone).await;
+                        });
+                    }
+                    "toggle_mascot" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = hide_session(app_clone.clone()).await;
+                            restore_mascot_window(&app_clone, true).await;
+                        });
+                    }
+                    "reset_mascot_pos" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = reset_mascot_position(app_clone).await;
+                        });
+                    }
+                    "toggle_autostart" => {
+                        let autolaunch = app.autolaunch();
+                        let currently_enabled = autolaunch.is_enabled().unwrap_or(false);
+                        if currently_enabled {
+                            if autolaunch.disable().is_ok() {
+                                let _ = item_autostart_clone.set_checked(false);
+                                update_config_internal(app, |cfg| {
+                                    cfg.autostart_enabled = Some(false);
+                                });
+                            }
+                        } else {
+                            if autolaunch.enable().is_ok() {
+                                let _ = item_autostart_clone.set_checked(true);
+                                update_config_internal(app, |cfg| {
+                                    cfg.autostart_enabled = Some(true);
+                                });
+                            }
+                        }
+                    }
+                    "toggle_sound" => {
+                        let mut configs = load_plugin_configs_internal(app);
+                        let current = configs.setting.get("sound_enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let next = !current;
+                        if let Some(map) = configs.setting.as_object_mut() {
+                            map.insert("sound_enabled".to_string(), serde_json::Value::Bool(next));
+                        }
+                        let _ = save_plugin_configs(app.clone(), configs.setting, configs.quotes);
+                        let _ = item_sound_clone.set_checked(next);
+                    }
+                    "scale_large" => {
+                        let _ = item_scale_large_clone.set_checked(true);
+                        let _ = item_scale_standard_clone.set_checked(false);
+                        let _ = item_scale_small_clone.set_checked(false);
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = set_mascot_scale(app_clone, "large".to_string()).await;
+                        });
+                    }
+                    "scale_standard" => {
+                        let _ = item_scale_large_clone.set_checked(false);
+                        let _ = item_scale_standard_clone.set_checked(true);
+                        let _ = item_scale_small_clone.set_checked(false);
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = set_mascot_scale(app_clone, "standard".to_string()).await;
+                        });
+                    }
+                    "scale_small" => {
+                        let _ = item_scale_large_clone.set_checked(false);
+                        let _ = item_scale_standard_clone.set_checked(false);
+                        let _ = item_scale_small_clone.set_checked(true);
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = set_mascot_scale(app_clone, "small".to_string()).await;
+                        });
+                    }
+                    "toggle_size" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = toggle_size_mode(app_clone).await;
+                        });
+                    }
+                    "open_browser" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = open_in_browser(app_clone).await;
+                        });
+                    }
+                    "quit" => {
+                        flush_config_to_disk(app);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = toggle_minimize_restore(app).await;
+                        });
+                    }
+                })
+                .build(handle)?;
+
+            // グローバルホットキーの登録 (Ctrl+Shift+G): 最小化 / 元に戻す
+            if let Ok(shortcut) = "Ctrl+Shift+G".parse::<Shortcut>() {
+                let _ = app.global_shortcut().on_shortcut(shortcut, |app, _sc, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = toggle_minimize_restore(app_clone).await;
+                        });
+                    }
+                });
+            }
+
+            // 設定の初期サイズ・位置・アイコンをメインウィンドウに反映
+            let config = load_config_internal(handle);
+            set_mascot_mode_hit_state(handle, config.size_mode == "mascot");
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.set_icon(tauri::include_image!("icons/128x128.png"));
+                let (w, h) = if config.size_mode == "large" {
+                    (LARGE_WIDTH, LARGE_HEIGHT)
+                } else if config.size_mode == "mascot" {
+                    let (mw, mh, _) = get_mascot_dimensions(&config.mascot_scale);
+                    (mw, mh)
+                } else {
+                    (SMALL_WIDTH, SMALL_HEIGHT)
+                };
+                let scale_factor = main_win.scale_factor().unwrap_or(1.0);
+                let target_size = tauri::PhysicalSize::new((w * scale_factor).round() as u32, (h * scale_factor).round() as u32);
+                let _ = main_win.set_size(LogicalSize::new(w, h));
+
+                if config.size_mode == "mascot" {
+                    if let Some(pos) = config.mascot_pos.filter(|p| p.0 > -10000 && p.1 > -10000) {
+                        set_last_mascot_pos(pos);
+                        let _ = main_win.set_position(tauri::PhysicalPosition::new(pos.0, pos.1));
+                    } else {
+                        let def_pos = get_mascot_default_position(&main_win, &config.mascot_scale);
+                        clamp_window_to_monitor(&main_win, Some(def_pos), Some(target_size));
+                        if let Ok(actual) = main_win.outer_position() {
+                            if actual.x > -10000 && actual.y > -10000 {
+                                set_last_mascot_pos((actual.x, actual.y));
+                                update_config_internal(handle, |cfg| {
+                                    cfg.mascot_pos = Some((actual.x, actual.y));
+                                });
+                            }
+                        }
+                    }
+                } else if config.size_mode == "large" {
+                    clamp_window_to_monitor(&main_win, config.large_pos, Some(target_size));
+                } else {
+                    clamp_window_to_monitor(&main_win, config.small_pos, Some(target_size));
+                }
+
+                // ウィンドウ終了・移動イベント
+                let app_handle_for_events = handle.clone();
+                main_win.on_window_event(move |event| {
+                    match event {
+                        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                            // main ウィンドウが閉じられた場合はプロセスを残さず確実に完全終了
+                            flush_config_to_disk(&app_handle_for_events);
+                            app_handle_for_events.exit(0);
+                        }
+                        tauri::WindowEvent::Moved(pos) => {
+                            if IS_RESTORING_MASCOT.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            // 最小化・非表示時の異常座標（Windowsの -32000 等）は絶対に保存しない
+                            if pos.x < -10000 || pos.y < -10000 {
+                                return;
+                            }
+                            if let Some(win) = app_handle_for_events.get_webview_window("main") {
+                                if win.is_minimized().unwrap_or(false) || !win.is_visible().unwrap_or(true) {
+                                    return;
+                                }
+                            }
+                            schedule_debounced_config_update(&app_handle_for_events, |cfg| {
+                                if cfg.size_mode == "mascot" {
+                                    set_last_mascot_pos((pos.x, pos.y));
+                                    cfg.mascot_pos = Some((pos.x, pos.y));
+                                } else if cfg.size_mode == "large" {
+                                    cfg.large_pos = Some((pos.x, pos.y));
+                                } else if cfg.size_mode == "small" {
+                                    cfg.small_pos = Some((pos.x, pos.y));
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                });
+            }
+
+            // セッションウィンドウをバックグラウンドで先行初期化
+            let _ = ensure_session_window(handle);
+
+            // マスコットモード時の透明領域クリック透過ポーリング (Issue #60)
+            let app_handle_for_hit = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
+                loop {
+                    interval.tick().await;
+                    sync_mascot_cursor_passthrough(&app_handle_for_hit);
+                }
+            });
+
+            // MCP サーバー初期化 (Issue #86)
+            mcp_server::init_from_config(handle.clone());
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            check_bridge_health,
+            get_avatar_data_url,
+            get_avatar_video_pack,
+            get_plugin_configs,
+            save_plugin_configs,
+            get_live_quotes,
+            save_live_quotes,
+            send_live_quotes_wake,
+            navigate_session,
+            open_avatar_dir,
+            open_settings_window,
+            close_settings_window,
+            get_avatar_state,
+            get_chat_messages,
+            inspect_latest_message,
+            send_chat_message,
+            get_usage_limit,
+            get_gadget_config,
+            save_gadget_config,
+            toggle_size_mode,
+            enter_mascot_mode,
+            restore_from_mascot,
+            reset_mascot_position,
+            set_mascot_scale,
+            sync_mascot_bubble_direction,
+            update_mascot_hit_rects,
+            toggle_minimize_restore,
+            save_current_window_position,
+            open_in_browser,
+            open_or_show_session,
+            hide_session,
+            reload_session,
+            inspect_session_reload_safety,
+            log_session_recovery_event,
+            open_mascot_devtools,
+            open_session_devtools,
+            get_session_status,
+            drag_window,
+            minimize_window,
+            close_window,
+            check_for_app_update,
+            handle_update_notification_action,
+            open_release_page,
+            set_update_notify_enabled,
+            synthesize_tts_audio,
+            get_lipsync_status,
+            get_lipsync_pack,
+            save_lipsync_image,
+            get_mcp_status,
+            update_mcp_config,
+            regenerate_mcp_token,
+            check_stt_bridge_health,
+            transcribe_stt_audio,
+            open_stt_bridge_download_page,
+            check_tts_bridge_health,
+            open_tts_bridge_download_page
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+
+pub fn ensure_avatar_seeds_in_dir(base_dir: &std::path::Path) {
+    let _ = fs::create_dir_all(base_dir);
+
+    let setting_path = base_dir.join("setting.json");
+    if !setting_path.exists() {
+        let _ = fs::write(&setting_path, EMBEDDED_SETTING_JSON);
+    }
+
+    let plugin_dir = base_dir.join("plugin");
+    let _ = fs::create_dir_all(&plugin_dir);
+    let quotes_path = plugin_dir.join("quotes.json");
+    if !quotes_path.exists() {
+        let _ = fs::write(&quotes_path, EMBEDDED_QUOTES_JSON);
+    }
+}
+
+pub fn collect_plugins_from_dirs(avatar_dirs: &[PathBuf]) -> Vec<PluginVideoItem> {
+    let mut plugins: Vec<PluginVideoItem> = Vec::new();
+    let mut loaded_plugin_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for d in avatar_dirs {
+        let pdir = d.join("plugin");
+        if pdir.exists() && pdir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&pdir) {
+                let mut mp4_paths: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|de| de.path()))
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|ext| ext.to_str())
+                                .map(|ext| ext.eq_ignore_ascii_case("mp4"))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                mp4_paths.sort();
+
+                for path in mp4_paths {
+                    let Some(file_name) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+                        continue;
+                    };
+
+                    if loaded_plugin_names.contains(&file_name) {
+                        continue;
+                    }
+
+                    if let Ok(bytes) = fs::read(&path) {
+                        if !bytes.is_empty() {
+                            let data_url =
+                                format!("data:video/mp4;base64,{}", BASE64_STANDARD.encode(&bytes));
+                            loaded_plugin_names.insert(file_name.clone());
+                            plugins.push(PluginVideoItem {
+                                name: file_name,
+                                data_url,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    plugins
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gadget_config_default_and_legacy_deserialization() {
+        let def = GadgetConfig::default();
+        assert_eq!(def.size_mode, "mascot");
+        assert_eq!(def.last_normal_mode, "small");
+        assert_eq!(def.message_limit, 5);
+        assert_eq!(def.avatar_name, "Gemini");
+        assert_eq!(def.mascot_scale, "standard");
+        assert!(def.mascot_bubble_on_left);
+        assert!(!def.update_notify_enabled);
+        assert!(def.update_last_checked_epoch.is_none());
+        assert!(def.update_latest_version.is_none());
+        assert!(def.update_notified_version.is_none());
+        assert!(def.update_skipped_version.is_none());
+        assert!(def.update_snooze_until_epoch.is_none());
+        assert!(!def.mcp_enabled);
+        assert_eq!(def.mcp_port, mcp_server::DEFAULT_MCP_PORT);
+        assert!(def.mcp_auth_token.is_none());
+
+        // 旧バージョンの設定JSON（新規フィールド欠落）からのデシリアライズ互換性検証
+        let legacy_json = r#"{
+            "size_mode": "small",
+            "message_limit": 10,
+            "hotkey": "Ctrl+Shift+G",
+            "last_limit_info": null
+        }"#;
+        let parsed: GadgetConfig = serde_json::from_str(legacy_json).expect("legacy json should parse");
+        assert_eq!(parsed.size_mode, "small");
+        assert_eq!(parsed.last_normal_mode, "small");
+        assert_eq!(parsed.message_limit, 10);
+        assert_eq!(parsed.avatar_name, "Gemini");
+        assert_eq!(parsed.mascot_scale, "standard");
+        assert!(parsed.mascot_bubble_on_left);
+        assert!(parsed.mascot_pos.is_none());
+        assert!(!parsed.update_notify_enabled);
+        assert!(parsed.update_last_checked_epoch.is_none());
+        assert!(parsed.update_latest_version.is_none());
+        assert!(parsed.update_notified_version.is_none());
+        assert!(parsed.update_skipped_version.is_none());
+        assert!(parsed.update_snooze_until_epoch.is_none());
+        assert!(!parsed.mcp_enabled);
+        assert_eq!(parsed.mcp_port, mcp_server::DEFAULT_MCP_PORT);
+        assert!(parsed.mcp_auth_token.is_none());
+    }
+
+    #[test]
+    fn test_mascot_dimensions_and_avatar_size() {
+        assert_eq!(get_mascot_dimensions("small"), (496.0, 208.0, 0.8));
+        assert_eq!(get_mascot_dimensions("standard"), (620.0, 260.0, 1.0));
+        assert_eq!(get_mascot_dimensions("large"), (775.0, 325.0, 1.25));
+        assert_eq!(get_mascot_dimensions("unknown"), (620.0, 260.0, 1.0));
+
+        assert_eq!(get_mascot_avatar_size("small"), 93.0);
+        assert_eq!(get_mascot_avatar_size("standard"), 116.0);
+        assert_eq!(get_mascot_avatar_size("large"), 145.0);
+    }
+
+    #[test]
+    fn test_last_mascot_pos_ignores_invalid_minimized_coordinates() {
+        // Issue #30: Windows最小化時の -32000 等の異常座標で上書きされないことを検証
+        set_last_mascot_pos((450, 620));
+        assert_eq!(get_last_mascot_pos(), Some((450, 620)));
+
+        set_last_mascot_pos((-32000, -32000));
+        assert_eq!(get_last_mascot_pos(), Some((450, 620)));
+    }
+
+    #[test]
+    fn test_normalize_url_for_compare() {
+        // Issue #46: 専用チャットURL比較時のクエリ・ハッシュ・末尾スラッシュ正規化検証
+        assert_eq!(
+            normalize_url_for_compare("https://muse.ai/chat/abc-123/?__pwa=1#bottom"),
+            "https://muse.ai/chat/abc-123"
+        );
+        assert_eq!(
+            normalize_url_for_compare("  HTTPS://MUSE.AI/Chat/Abc-123/// "),
+            "https://muse.ai/chat/abc-123"
+        );
+    }
+
+    #[test]
+    fn test_extract_latest_assistant_text() {
+        let msgs = serde_json::json!([
+            { "role": "user", "text": "こんにちは" },
+            { "role": "assistant", "text": "最初の返答" },
+            { "role": "user", "text": "次の質問" },
+            { "role": "assistant", "text": "最新の返答です！" }
+        ]);
+        assert_eq!(
+            extract_latest_assistant_text(&msgs),
+            Some("最新の返答です！".to_string())
+        );
+
+        let user_only = serde_json::json!([
+            { "role": "user", "text": "まだ返答なし" }
+        ]);
+        assert_eq!(extract_latest_assistant_text(&user_only), None);
+    }
+
+    #[test]
+    fn test_parse_bridge_payload() {
+        let ok_val = serde_json::json!({
+            "ok": true,
+            "data": { "state": "working" }
+        });
+        let res = parse_bridge_payload(ok_val).expect("should succeed");
+        assert_eq!(res.get("state").and_then(|v| v.as_str()), Some("working"));
+
+        let err_val = serde_json::json!({
+            "ok": false,
+            "error": "UNSUPPORTED_DOM: element not found"
+        });
+        let err = parse_bridge_payload(err_val).expect_err("should fail");
+        assert!(err.contains("UNSUPPORTED_DOM"));
+    }
+
+    #[test]
+    fn test_embedded_json_validity() {
+        let setting: serde_json::Value =
+            serde_json::from_str(EMBEDDED_SETTING_JSON).expect("EMBEDDED_SETTING_JSON must be valid JSON");
+        assert!(setting.get("idle_threshold_sec").is_some());
+        let stt = setting.get("stt").expect("stt section must exist in EMBEDDED_SETTING_JSON");
+        assert_eq!(stt.get("enabled").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            stt.get("endpoint_url").and_then(|v| v.as_str()),
+            Some("http://127.0.0.1:8081")
+        );
+        assert_eq!(
+            stt.get("recording_mode").and_then(|v| v.as_str()),
+            Some("toggle")
+        );
+        assert_eq!(
+            stt.get("silence_auto_stop").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            stt.get("ptt_key").and_then(|v| v.as_str()),
+            Some("ControlRight")
+        );
+
+        let quotes: serde_json::Value =
+            serde_json::from_str(EMBEDDED_QUOTES_JSON).expect("EMBEDDED_QUOTES_JSON must be valid JSON");
+        assert!(quotes.get("touch_reactions").is_some());
+        assert!(quotes.get("default_idle_quotes").is_some());
+        assert!(quotes.get("videos").is_some());
+    }
+
+    #[test]
+    fn test_seed_and_multi_dir_plugin_collection() {
+        // Issue #38, #47: AppData優先シード生成と複数フォルダからのプラグイン動画マージ（同名重複排除）検証
+        let tmp_base = std::env::temp_dir().join(format!("muse_mascot_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_base);
+
+        let dir_appdata = tmp_base.join("appdata_avatars");
+        let dir_fallback = tmp_base.join("fallback_avatars");
+
+        ensure_avatar_seeds_in_dir(&dir_appdata);
+        assert!(dir_appdata.join("setting.json").exists());
+        assert!(dir_appdata.join("plugin").join("quotes.json").exists());
+
+        let p1 = dir_appdata.join("plugin");
+        let p2 = dir_fallback.join("plugin");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+
+        // dir_appdata に eating.mp4 ("custom_eating")
+        fs::write(p1.join("eating.mp4"), b"custom_eating").unwrap();
+        // dir_fallback に eating.mp4 ("default_eating") と sleeping.mp4 ("default_sleeping")
+        fs::write(p2.join("eating.mp4"), b"default_eating").unwrap();
+        fs::write(p2.join("sleeping.mp4"), b"default_sleeping").unwrap();
+        // 空ファイルは無視されるべき
+        fs::write(p2.join("empty.mp4"), b"").unwrap();
+
+        let collected = collect_plugins_from_dirs(&[dir_appdata.clone(), dir_fallback.clone()]);
+        assert_eq!(collected.len(), 2);
+
+        let eating = collected.iter().find(|i| i.name == "eating.mp4").expect("eating.mp4 should exist");
+        let sleeping = collected.iter().find(|i| i.name == "sleeping.mp4").expect("sleeping.mp4 should exist");
+
+        // 優先ディレクトリ(dir_appdata)の eating.mp4 が採用されていること
+        let expected_eating = format!("data:video/mp4;base64,{}", BASE64_STANDARD.encode(b"custom_eating"));
+        assert_eq!(eating.data_url, expected_eating);
+
+        // 第2ディレクトリ(dir_fallback)の sleeping.mp4 もマージ収集されていること
+        let expected_sleeping = format!("data:video/mp4;base64,{}", BASE64_STANDARD.encode(b"default_sleeping"));
+        assert_eq!(sleeping.data_url, expected_sleeping);
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn test_is_same_chat_url() {
+        assert!(is_same_chat_url(
+            "https://muse.ai/thread/76e0499a-0c43-4644-87db-95b14cf2bdac",
+            "https://muse.ai/thread/76e0499a-0c43-4644-87db-95b14cf2bdac/?__pwa=1"
+        ));
+        assert!(is_same_chat_url(
+            "https://muse.ai/?__pwa=1",
+            "https://muse.ai/"
+        ));
+        assert!(!is_same_chat_url(
+            "https://muse.ai/thread/76e0499a-0c43-4644-87db-95b14cf2bdac",
+            "https://muse.ai/"
+        ));
+        assert!(!is_same_chat_url("", "https://muse.ai/"));
+    }
+
+    #[test]
+    fn test_append_recovery_log_to_path_and_rotation() {
+        let tmp_base = std::env::temp_dir().join(format!("muse_recovery_log_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_base);
+        let log_path = tmp_base.join("session_recovery.log");
+
+        append_recovery_log_to_path(&log_path, "sleep_resume", "reason=sleep_resume, ready=true");
+        append_recovery_log_to_path(&log_path, "reload_success", "url_matched=true");
+
+        let body = fs::read_to_string(&log_path).expect("log file should exist");
+        assert!(body.contains("[sleep_resume] reason=sleep_resume, ready=true"));
+        assert!(body.contains("[reload_success] url_matched=true"));
+
+        // 1MB 超えでローテートされることを確認
+        let oversized = vec![b'x'; 1_048_600];
+        fs::write(&log_path, oversized).unwrap();
+        append_recovery_log_to_path(&log_path, "post_rotate", "ok=true");
+
+        let old_path = log_path.with_extension("log.old");
+        assert!(old_path.exists());
+        let rotated_body = fs::read_to_string(&log_path).unwrap();
+        assert!(rotated_body.contains("[post_rotate] ok=true"));
+        assert!(rotated_body.len() < 1024);
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn test_session_external_url_detection() {
+        let muse_root = tauri::Url::parse("https://gemini.google.com/app").unwrap();
+        let muse_sub = tauri::Url::parse("https://gemini.google.com/app/123").unwrap();
+        let google_auth = tauri::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
+        let apple_auth = tauri::Url::parse("https://appleid.apple.com/auth/authorize").unwrap();
+        // Issue #85: 実ログに記録された Meta/Facebook 認証リダイレクト URL パターン
+        let fb_aymh = tauri::Url::parse("https://www.facebook.com/aymh/redirect-cycle/?t=6&rcs=ATo806d3wC1vcNNPssaCyQLzVvIKAeGwxXxShgJPmb").unwrap();
+        let meta_auth = tauri::Url::parse("https://auth.meta.com/login").unwrap();
+        let meta_center = tauri::Url::parse("https://accountscenter.meta.com/").unwrap();
+        let ig_login = tauri::Url::parse("https://www.instagram.com/accounts/login/").unwrap();
+        // 将来の未知 SSO ドメイン誤爆防止テスト
+        let unknown_sso = tauri::Url::parse("https://sso.future-provider.example/oauth/authorize?client_id=abc&redirect_uri=https://gemini.google.com/cb").unwrap();
+        let unknown_aymh = tauri::Url::parse("https://unknown.example/aymh/redirect-cycle/?t=1").unwrap();
+
+        let external_site = tauri::Url::parse("https://github.com/mowthow-works/desktop-mascot-for-gemini").unwrap();
+        let google_search = tauri::Url::parse("https://www.google.com/search?q=muse").unwrap();
+        let mailto_url = tauri::Url::parse("mailto:support@example.com").unwrap();
+        let about_blank = tauri::Url::parse("about:blank").unwrap();
+
+        assert!(!should_open_session_url_externally(&muse_root));
+        assert!(!should_open_session_url_externally(&muse_sub));
+        assert!(!should_open_session_url_externally(&google_auth));
+        assert!(should_open_session_url_externally(&apple_auth));
+        assert!(should_open_session_url_externally(&fb_aymh));
+        assert!(should_open_session_url_externally(&meta_auth));
+        assert!(should_open_session_url_externally(&meta_center));
+        assert!(should_open_session_url_externally(&ig_login));
+        assert!(should_open_session_url_externally(&external_site));
+        assert!(should_open_session_url_externally(&google_search));
+        assert!(should_open_session_url_externally(&mailto_url));
+        assert!(!should_open_session_url_externally(&about_blank));
+
+        // 2層防御: 非表示中および認証・SSO リダイレクト時は WebView 内で許可し外部ブラウザを起動しない
+        assert_eq!(
+            decide_session_navigation_action(&fb_aymh, false),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&fb_aymh, true),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&unknown_sso, true),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&unknown_aymh, true),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&external_site, false),
+            SessionNavigationAction::AllowInWebview
+        );
+        assert_eq!(
+            decide_session_navigation_action(&external_site, true),
+            SessionNavigationAction::OpenExternallyAndBlock
+        );
+    }
+
+    #[test]
+    fn test_plan_autostart_reconciliation() {
+        // 初回移行時（config 未保存）は OS の現在状態を取り込んで config に保存する
+        assert_eq!(
+            plan_autostart_reconciliation(None, true),
+            AutostartReconcilePlan {
+                desired_enabled: true,
+                should_save_config: true,
+                should_apply_os: false,
+            }
+        );
+        assert_eq!(
+            plan_autostart_reconciliation(None, false),
+            AutostartReconcilePlan {
+                desired_enabled: false,
+                should_save_config: true,
+                should_apply_os: false,
+            }
+        );
+
+        // config が true なのに OS 側が消えている場合は自動復元する
+        assert_eq!(
+            plan_autostart_reconciliation(Some(true), false),
+            AutostartReconcilePlan {
+                desired_enabled: true,
+                should_save_config: false,
+                should_apply_os: true,
+            }
+        );
+
+        // config と OS 側が一致していれば何もしない
+        assert_eq!(
+            plan_autostart_reconciliation(Some(true), true),
+            AutostartReconcilePlan {
+                desired_enabled: true,
+                should_save_config: false,
+                should_apply_os: false,
+            }
+        );
+        assert_eq!(
+            plan_autostart_reconciliation(Some(false), false),
+            AutostartReconcilePlan {
+                desired_enabled: false,
+                should_save_config: false,
+                should_apply_os: false,
+            }
+        );
+
+        // config が false なのに OS 側が有効な場合は無効化して同期する
+        assert_eq!(
+            plan_autostart_reconciliation(Some(false), true),
+            AutostartReconcilePlan {
+                desired_enabled: false,
+                should_save_config: false,
+                should_apply_os: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_write_config_to_path_if_changed_and_usage_limit_diff() {
+        let tmp_base = std::env::temp_dir().join(format!("muse_cfg_perf_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_base);
+        fs::create_dir_all(&tmp_base).unwrap();
+        let cfg_path = tmp_base.join("gadget_config.json");
+
+        let cfg1 = GadgetConfig::default();
+        // 初回はファイルが無いため書き出される
+        assert!(write_config_to_path_if_changed(&cfg_path, None, &cfg1).unwrap());
+        assert!(cfg_path.exists());
+        assert!(!cfg_path.with_extension("json.tmp").exists());
+
+        // 同一内容ならスキップされる (false)
+        assert!(!write_config_to_path_if_changed(&cfg_path, Some(&cfg1), &cfg1).unwrap());
+
+        // 内容が変わったら書き出される (true)
+        let mut cfg2 = cfg1.clone();
+        cfg2.autostart_enabled = Some(true);
+        assert!(write_config_to_path_if_changed(&cfg_path, Some(&cfg1), &cfg2).unwrap());
+
+        // UsageLimitInfo は updated_at のみの変化なら変更なし扱い
+        let lim1 = UsageLimitInfo {
+            plan_name: "Pro".to_string(),
+            used_percent: Some(42),
+            remaining_percent: Some(58),
+            reset_text: "1週間の上限".to_string(),
+            updated_at: "2026-11-12 22:00:00".to_string(),
+        };
+        let mut lim2 = lim1.clone();
+        lim2.updated_at = "2026-11-12 22:02:00".to_string();
+        assert!(!has_usage_limit_changed(Some(&lim1), &lim2));
+
+        lim2.used_percent = Some(43);
+        lim2.remaining_percent = Some(57);
+        assert!(has_usage_limit_changed(Some(&lim1), &lim2));
+        assert!(has_usage_limit_changed(None, &lim1));
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn test_is_cursor_in_hit_rects_handles_dpi_and_padding() {
+        let rects = vec![HitRect {
+            x: 492.0,
+            y: 45.0,
+            width: 120.0,
+            height: 170.0,
+        }];
+
+        // 空の場合は安全のため透過しない (true)
+        assert!(is_cursor_in_hit_rects((10.0, 10.0), (100, 100), 1.0, &[]));
+
+        // スケール 1.0: ウィンドウ左上 (100, 100)、ローカル座標 (500, 100) はアバター矩形内
+        assert!(is_cursor_in_hit_rects((600.0, 200.0), (100, 100), 1.0, &rects));
+
+        // スケール 1.0: 左側の透明吹き出し予定領域 (ローカル x=200, y=100) は矩形外 -> 透過 (false)
+        assert!(!is_cursor_in_hit_rects((300.0, 200.0), (100, 100), 1.0, &rects));
+
+        // パディング (4px) 境界内はヒット扱い (x = 492 - 3 = 489)
+        assert!(is_cursor_in_hit_rects((589.0, 200.0), (100, 100), 1.0, &rects));
+
+        // 高DPI (1.5x): 物理 (100 + 500*1.5, 100 + 100*1.5) = (850, 250) -> ローカル (500, 100)
+        assert!(is_cursor_in_hit_rects((850.0, 250.0), (100, 100), 1.5, &rects));
+        // 高DPI (1.5x): 物理 (100 + 200*1.5, 100 + 100*1.5) = (400, 250) -> ローカル (200, 100) は透過
+        assert!(!is_cursor_in_hit_rects((400.0, 250.0), (100, 100), 1.5, &rects));
+    }
+
+    #[test]
+    fn test_parse_stable_semver_and_is_newer_semver() {
+        assert_eq!(parse_stable_semver("1.1.11"), Some((1, 1, 11)));
+        assert_eq!(parse_stable_semver("v1.2.0"), Some((1, 2, 0)));
+        assert_eq!(parse_stable_semver(" V2.10.3 "), Some((2, 10, 3)));
+
+        // プレリリース / ビルドメタデータ / 不正形式は None
+        assert_eq!(parse_stable_semver("v1.2.0-beta.1"), None);
+        assert_eq!(parse_stable_semver("1.2.0-rc.1"), None);
+        assert_eq!(parse_stable_semver("1.2.0+build.5"), None);
+        assert_eq!(parse_stable_semver("v1.2"), None);
+        assert_eq!(parse_stable_semver("1.2.3.4"), None);
+        assert_eq!(parse_stable_semver(""), None);
+        assert_eq!(parse_stable_semver("invalid"), None);
+
+        assert_eq!(normalize_semver_str(" v1.2.3 "), Some("1.2.3".to_string()));
+        assert_eq!(normalize_semver_str("v1.2.3-rc.1"), None);
+
+        // バージョン比較
+        assert!(is_newer_semver("1.1.11", "1.1.12"));
+        assert!(is_newer_semver("1.1.9", "v1.1.10"));
+        assert!(is_newer_semver("v1.1.11", "1.2.0"));
+        assert!(!is_newer_semver("1.1.11", "v1.1.11"));
+        assert!(!is_newer_semver("1.2.0", "1.1.11"));
+        assert!(!is_newer_semver("1.1.11", "1.2.0-beta.1"));
+        assert!(!is_newer_semver("1.1.11", "1.2.0-rc.1"));
+    }
+
+    #[test]
+    fn test_extract_latest_stable_version_from_atom() {
+        let atom_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from desktop-mascot-for-muse</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/12345/v1.3.0-beta.1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/mowthow-works/desktop-mascot-for-gemini/releases/tag/v1.3.0-beta.1"/>
+    <title>v1.3.0 Beta 1</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/12345/v1.2.1-rc.1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/mowthow-works/desktop-mascot-for-gemini/releases/tag/v1.2.1-rc.1"/>
+    <title>v1.2.1-rc.1</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/12345/v1.1.11</id>
+    <link rel="alternate" type="text/html" href="https://github.com/mowthow-works/desktop-mascot-for-gemini/releases/tag/v1.1.11"/>
+    <title>v1.1.11</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/12345/v1.2.0</id>
+    <link rel="alternate" type="text/html" href="https://github.com/mowthow-works/desktop-mascot-for-gemini/releases/tag/v1.2.0"/>
+    <title>v1.2.0 Release</title>
+  </entry>
+</feed>"#;
+        assert_eq!(
+            extract_latest_stable_version_from_atom(atom_xml),
+            Some("1.2.0".to_string())
+        );
+
+        // クエリ付き / <id> フォールバック / <title> フォールバック
+        let fallback_xml = r#"<feed>
+  <entry>
+    <id>urn:uuid:1111</id>
+    <title>v1.2.5 リリースのお知らせ</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/12345/v1.3.1</id>
+    <title>Release 1.3.1</title>
+  </entry>
+  <entry>
+    <link href="https://github.com/org/repo/releases/tag/v1.4.2/?src=atom"/>
+    <title>Latest</title>
+  </entry>
+</feed>"#;
+        assert_eq!(
+            extract_latest_stable_version_from_atom(fallback_xml),
+            Some("1.4.2".to_string())
+        );
+
+        // プレリリースのみの場合は None
+        let prerelease_only = r#"<feed>
+  <entry>
+    <id>tag:github.com,2008:Repository/12345/v2.0.0-alpha.1</id>
+    <link href="https://github.com/org/repo/releases/tag/v2.0.0-alpha.1"/>
+    <title>v2.0.0-alpha.1</title>
+  </entry>
+</feed>"#;
+        assert_eq!(extract_latest_stable_version_from_atom(prerelease_only), None);
+        assert_eq!(extract_latest_stable_version_from_atom(""), None);
+    }
+
+    #[test]
+    fn test_evaluate_update_status_and_notification_actions() {
+        let now = 1_700_000_000i64;
+        let mut cfg = GadgetConfig::default();
+        cfg.update_notify_enabled = true;
+        cfg.update_latest_version = Some("1.2.0".to_string());
+
+        // 初期状態: バッジも吹き出しも表示
+        let st1 = evaluate_update_status(&cfg, "1.1.11", now);
+        assert!(st1.update_available);
+        assert_eq!(st1.current_version, "1.1.11");
+        assert_eq!(st1.latest_version, Some("1.2.0".to_string()));
+        assert!(st1.show_badge);
+        assert!(st1.show_bubble);
+        assert_eq!(st1.distribution_url, RELEASE_DISTRIBUTION_URL);
+        assert!(st1.notify_enabled);
+
+        // shown 後: バッジは残るが吹き出しは抑制
+        apply_update_notification_action_to_config(&mut cfg, "shown", Some("v1.2.0"), now);
+        let st2 = evaluate_update_status(&cfg, "1.1.11", now + 10);
+        assert!(st2.show_badge);
+        assert!(!st2.show_bubble);
+
+        // snooze: 24時間以内は吹き出し非表示、24時間経過後は再表示
+        apply_update_notification_action_to_config(&mut cfg, "snooze", Some("1.2.0"), now);
+        assert!(cfg.update_notified_version.is_none());
+        let st_snoozed = evaluate_update_status(&cfg, "1.1.11", now + 3600);
+        assert!(st_snoozed.show_badge);
+        assert!(!st_snoozed.show_bubble);
+
+        let st_after_24h = evaluate_update_status(&cfg, "1.1.11", now + UPDATE_SNOOZE_DURATION_SEC);
+        assert!(st_after_24h.show_badge);
+        assert!(st_after_24h.show_bubble);
+
+        // skip: 同一バージョンは非表示、さらに新しいバージョン(1.3.0)が出たら再表示
+        apply_update_notification_action_to_config(&mut cfg, "skip", Some("1.2.0"), now);
+        let st_skipped = evaluate_update_status(&cfg, "1.1.11", now + UPDATE_SNOOZE_DURATION_SEC + 10);
+        assert!(st_skipped.show_badge);
+        assert!(!st_skipped.show_bubble);
+
+        cfg.update_latest_version = Some("1.3.0".to_string());
+        let st_newer = evaluate_update_status(&cfg, "1.1.11", now + UPDATE_SNOOZE_DURATION_SEC + 10);
+        assert!(st_newer.show_badge);
+        assert!(st_newer.show_bubble);
+
+        // 設定 OFF で両方 false
+        cfg.update_notify_enabled = false;
+        let st_off = evaluate_update_status(&cfg, "1.1.11", now + UPDATE_SNOOZE_DURATION_SEC + 10);
+        assert!(st_off.update_available);
+        assert!(!st_off.show_badge);
+        assert!(!st_off.show_bubble);
+        assert!(!st_off.notify_enabled);
+
+        // 同等または旧バージョンなら update_available = false
+        cfg.update_notify_enabled = true;
+        cfg.update_latest_version = Some("1.1.11".to_string());
+        let st_same = evaluate_update_status(&cfg, "1.1.11", now);
+        assert!(!st_same.update_available);
+        assert!(!st_same.show_badge);
+        assert!(!st_same.show_bubble);
+    }
+
+    #[test]
+    fn test_should_fetch_update_intervals_and_force() {
+        let now = 1_700_000_000i64;
+        let mut cfg = GadgetConfig::default();
+        cfg.update_notify_enabled = true;
+
+        // 初回（未チェック・未試行）は取得する
+        assert!(should_fetch_update(&cfg, None, now, 0));
+
+        // 前回チェックから6時間未満はスキップ
+        cfg.update_last_checked_epoch = Some(now - (UPDATE_CHECK_INTERVAL_SEC - 1));
+        assert!(!should_fetch_update(&cfg, None, now, 0));
+
+        // 6時間以上経過しても失敗クールダウン（30分未満）中はスキップ
+        cfg.update_last_checked_epoch = Some(now - UPDATE_CHECK_INTERVAL_SEC);
+        assert!(!should_fetch_update(&cfg, None, now, now - (UPDATE_RETRY_COOLDOWN_SEC - 1)));
+
+        // 両方経過すれば取得する
+        assert!(should_fetch_update(&cfg, None, now, now - UPDATE_RETRY_COOLDOWN_SEC));
+
+        // force_check = true は間隔・クールダウンを無視して取得
+        cfg.update_last_checked_epoch = Some(now - 5);
+        assert!(should_fetch_update(&cfg, Some(true), now, now - 5));
+
+        // 通知設定 OFF 時は強制チェックでも取得しない
+        cfg.update_notify_enabled = false;
+        assert!(!should_fetch_update(&cfg, Some(true), now, 0));
+    }
+
+    #[test]
+    fn test_validate_tts_endpoint_url() {
+        assert_eq!(
+            validate_tts_endpoint_url("  http://127.0.0.1:8080/tts  ").unwrap(),
+            "http://127.0.0.1:8080/tts"
+        );
+        assert_eq!(
+            validate_tts_endpoint_url("https://tts.example.local/tts").unwrap(),
+            "https://tts.example.local/tts"
+        );
+        assert!(validate_tts_endpoint_url("").is_err());
+        assert!(validate_tts_endpoint_url("   ").is_err());
+        assert!(validate_tts_endpoint_url("file:///C:/test.mp3").is_err());
+        assert!(validate_tts_endpoint_url("ftp://127.0.0.1/tts").is_err());
+        assert!(validate_tts_endpoint_url("not-a-url").is_err());
+    }
+
+    #[test]
+    fn test_tts_base_url_and_health_response_parsers() {
+        assert_eq!(
+            normalize_tts_base_url("http://127.0.0.1:8080/tts").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_tts_base_url("http://127.0.0.1:8080/health/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_tts_base_url("https://tts.local:9000/").unwrap(),
+            "https://tts.local:9000"
+        );
+
+        // VOICEVOX 稼働中
+        let h_ok = parse_tts_health_response(
+            200,
+            r#"{"status":"ok","version":"0.2.0","backend":"voicevox","backend_ready":true}"#,
+        );
+        assert_eq!(h_ok.state, "ready");
+        assert_eq!(h_ok.backend.as_deref(), Some("voicevox"));
+        assert!(h_ok.message.contains("稼働中"));
+
+        // エンジン未準備
+        let h_not_ready = parse_tts_health_response(
+            200,
+            r#"{"status":"ok","version":"0.2.0","backend":"voicevox","backend_ready":false,"backend_error":"VOICEVOX not running"}"#,
+        );
+        assert_eq!(h_not_ready.state, "engine_not_ready");
+        assert!(h_not_ready.message.contains("VOICEVOX not running"));
+
+        // Irodori モデルロード中
+        let h_irodori_loading = parse_tts_health_response(
+            200,
+            r#"{"status":"ok","version":"0.2.0","backend":"irodori","backend_ready":true,"irodori_loaded":false}"#,
+        );
+        assert_eq!(h_irodori_loading.state, "starting");
+        assert!(h_irodori_loading.message.contains("Irodori-TTS"));
+
+        // openai_compat（backend_ready 省略）
+        let h_openai = parse_tts_health_response(
+            200,
+            r#"{"status":"ok","version":"0.2.0","backend":"openai_compat"}"#,
+        );
+        assert_eq!(h_openai.state, "ready");
+        assert!(h_openai.message.contains("ブリッジ検出"));
+
+        // 未検出 & 別サービス
+        assert_eq!(parse_tts_health_response(0, "").state, "offline");
+        assert_eq!(
+            parse_tts_health_response(200, r#"{"hello":"world"}"#).state,
+            "error"
+        );
+    }
+
+    #[test]
+    fn test_clamp_tts_timeout_sec() {
+        assert_eq!(clamp_tts_timeout_sec(None), TTS_DEFAULT_TIMEOUT_SEC);
+        assert_eq!(clamp_tts_timeout_sec(Some(0)), TTS_MIN_TIMEOUT_SEC);
+        assert_eq!(clamp_tts_timeout_sec(Some(1)), TTS_MIN_TIMEOUT_SEC);
+        assert_eq!(clamp_tts_timeout_sec(Some(15)), 15);
+        assert_eq!(clamp_tts_timeout_sec(Some(120)), TTS_MAX_TIMEOUT_SEC);
+    }
+
+    #[test]
+    fn test_detect_audio_mime_type() {
+        assert_eq!(detect_audio_mime_type(b"RIFF\x24\x00\x00\x00WAVEfmt "), "audio/wav");
+        assert_eq!(detect_audio_mime_type(b"OggS\x00\x02"), "audio/ogg");
+        assert_eq!(detect_audio_mime_type(b"fLaC\x00\x00"), "audio/flac");
+        assert_eq!(detect_audio_mime_type(b"ID3\x03\x00"), "audio/mpeg");
+        assert_eq!(detect_audio_mime_type(&[0xFF, 0xFB, 0x90, 0x00]), "audio/mpeg");
+    }
+
+    #[test]
+    fn test_clamp_session_logical_size() {
+        // 4K (3840x2160 @ 150% = 論理 2560x1440): デフォルト 1024x768 はそのまま維持
+        assert_eq!(
+            clamp_session_logical_size(1024.0, 768.0, 3840, 2160, 1.5),
+            (1024.0, 768.0)
+        );
+        // フルHD (1920x1080 @ 150% = 論理 1280x720): 高さ 768 は作業領域上限 (612) へクランプ
+        assert_eq!(
+            clamp_session_logical_size(1024.0, 768.0, 1920, 1080, 1.5),
+            (1024.0, 612.0)
+        );
+        // 2K (1920x1080 @ 100%) に 4K 時代の巨大サイズ (2600x1600) が来ても 90%/85% 以内へクランプ
+        assert_eq!(
+            clamp_session_logical_size(2600.0, 1600.0, 1920, 1080, 1.0),
+            (1728.0, 918.0)
+        );
+        // 極端に小さい値・NaN・不正スケールでも安全範囲へ収まる
+        assert_eq!(
+            clamp_session_logical_size(100.0, 100.0, 1920, 1080, 1.0),
+            (480.0, 420.0)
+        );
+        assert_eq!(
+            clamp_session_logical_size(f64::NAN, f64::INFINITY, 1920, 1080, 0.0),
+            (1024.0, 768.0)
+        );
+    }
+
+    #[test]
+    fn test_lipsync_filename_png_decode_and_dir_inspect() {
+        assert_eq!(validate_lipsync_filename("close.png").unwrap(), "close.png");
+        assert_eq!(validate_lipsync_filename("  Speak_Open.PNG ").unwrap(), "speak_open.png");
+        assert!(validate_lipsync_filename("../evil.png").is_err());
+        assert!(validate_lipsync_filename("sub/close.png").is_err());
+        assert!(validate_lipsync_filename("close.jpg").is_err());
+        assert!(validate_lipsync_filename("").is_err());
+
+        // 1x1 最小 PNG マジックバイト検証
+        let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let valid_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(fake_png));
+        assert_eq!(decode_png_data_url(&valid_url).unwrap(), fake_png);
+        assert!(decode_png_data_url("data:image/jpeg;base64,AAAA").is_err());
+        assert!(decode_png_data_url("data:image/png;base64,AAAA").is_err());
+
+        // inspect_lipsync_dir: incomplete -> 2step -> 4step + blink
+        let tmp_dir = std::env::temp_dir().join(format!("muse_lipsync_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let st0 = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st0.ready_mode, "incomplete");
+        assert!(!st0.has_close);
+
+        fs::write(tmp_dir.join("close.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("speak_open.png"), fake_png).unwrap();
+        let st2 = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st2.ready_mode, "2step");
+        assert!(st2.has_close && st2.has_open && !st2.has_blink);
+
+        fs::write(tmp_dir.join("small.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("mid.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("blink.png"), fake_png).unwrap();
+        let st4 = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st4.ready_mode, "4step");
+        assert!(st4.has_close && st4.has_small && st4.has_mid && st4.has_open && st4.has_blink);
+
+        let pack = load_lipsync_pack_from_dir(&tmp_dir);
+        assert_eq!(pack.ready_mode, "4step");
+        assert!(pack.close.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.small.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.mid.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.open.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.blink.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack.mouth_open.is_none());
+
+        // parts モード（目・口透過パーツ配置時は 4step より優先）
+        fs::write(tmp_dir.join("mouth_open.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("mouth_half.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("eye_half.png"), fake_png).unwrap();
+        fs::write(tmp_dir.join("eye_close.png"), fake_png).unwrap();
+        let st_parts = inspect_lipsync_dir(&tmp_dir);
+        assert_eq!(st_parts.ready_mode, "parts");
+        assert!(st_parts.has_eye_half && st_parts.has_eye_close);
+        assert!(!st_parts.has_mouth_small && st_parts.has_mouth_mid && st_parts.has_mouth_open);
+
+        let pack_parts = load_lipsync_pack_from_dir(&tmp_dir);
+        assert_eq!(pack_parts.ready_mode, "parts");
+        assert!(pack_parts.eye_half.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.eye_close.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.mouth_mid.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.mouth_open.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(pack_parts.mouth_small.is_none());
+
+        // 目パーツのみ（口パーツなし）でも parts モードになること
+        let eye_only_dir = tmp_dir.join("eye_only");
+        fs::create_dir_all(&eye_only_dir).unwrap();
+        fs::write(eye_only_dir.join("close.png"), fake_png).unwrap();
+        fs::write(eye_only_dir.join("eye_close.png"), fake_png).unwrap();
+        let st_eye_only = inspect_lipsync_dir(&eye_only_dir);
+        assert_eq!(st_eye_only.ready_mode, "parts");
+        assert!(st_eye_only.has_eye_close && !st_eye_only.has_mouth_open);
+
+        // 口パーツのみ（目パーツなし）でも parts モードになること
+        let mouth_only_dir = tmp_dir.join("mouth_only");
+        fs::create_dir_all(&mouth_only_dir).unwrap();
+        fs::write(mouth_only_dir.join("close.png"), fake_png).unwrap();
+        fs::write(mouth_only_dir.join("mouth_open.png"), fake_png).unwrap();
+        let st_mouth_only = inspect_lipsync_dir(&mouth_only_dir);
+        assert_eq!(st_mouth_only.ready_mode, "parts");
+        assert!(!st_mouth_only.has_eye_close && st_mouth_only.has_mouth_open);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_stt_url_timeout_wav_and_response_parsers() {
+        assert_eq!(
+            normalize_stt_base_url("  http://127.0.0.1:8081/  ").unwrap(),
+            "http://127.0.0.1:8081"
+        );
+        assert_eq!(
+            normalize_stt_base_url("http://127.0.0.1:8081/stt").unwrap(),
+            "http://127.0.0.1:8081"
+        );
+        assert_eq!(
+            normalize_stt_base_url("https://stt.local/v1/health").unwrap(),
+            "https://stt.local/v1"
+        );
+        assert!(normalize_stt_base_url("").is_err());
+        assert!(normalize_stt_base_url("ftp://127.0.0.1:8081").is_err());
+
+        assert_eq!(clamp_stt_timeout_sec(None), STT_DEFAULT_TIMEOUT_SEC);
+        assert_eq!(clamp_stt_timeout_sec(Some(1)), STT_MIN_TIMEOUT_SEC);
+        assert_eq!(clamp_stt_timeout_sec(Some(45)), 45);
+        assert_eq!(clamp_stt_timeout_sec(Some(999)), STT_MAX_TIMEOUT_SEC);
+
+        let mut valid_wav = vec![0u8; 44];
+        valid_wav[0..4].copy_from_slice(b"RIFF");
+        valid_wav[8..12].copy_from_slice(b"WAVE");
+        assert!(validate_wav_bytes(&valid_wav).is_ok());
+        assert!(validate_wav_bytes(&valid_wav[..20]).is_err());
+        assert!(validate_wav_bytes(&[0u8; 44]).is_err());
+
+        let h_ok = parse_stt_health_response(
+            200,
+            r#"{"status":"ok","model":"small","device":"cpu","compute_type":"int8"}"#,
+        );
+        assert_eq!(h_ok.state, "ready");
+        assert_eq!(h_ok.model.as_deref(), Some("small"));
+
+        let h_starting = parse_stt_health_response(503, r#"{"status":"starting"}"#);
+        assert_eq!(h_starting.state, "starting");
+
+        let h_downloading = parse_stt_health_response(
+            503,
+            r#"{"state":"downloading","download_progress":0.42}"#,
+        );
+        assert_eq!(h_downloading.state, "starting");
+        assert!(h_downloading.message.contains("ダウンロード"));
+
+        let h_warming = parse_stt_health_response(503, r#"{"state":"warming_up"}"#);
+        assert_eq!(h_warming.state, "starting");
+        assert!(h_warming.message.contains("ウォームアップ"));
+
+        let h_other = parse_stt_health_response(200, r#"{"hello":"world"}"#);
+        assert_eq!(h_other.state, "error");
+
+        let h_offline = parse_stt_health_response(0, "");
+        assert_eq!(h_offline.state, "offline");
+
+        let t_ok = parse_stt_transcribe_response(
+            200,
+            r#"{"text":"  こんにちは  ","language":"ja","duration_sec":2.5}"#,
+        )
+        .unwrap();
+        assert_eq!(t_ok.text, "こんにちは");
+        assert_eq!(t_ok.language, "ja");
+
+        let t_empty = parse_stt_transcribe_response(200, r#"{"text":"   ","language":"ja"}"#).unwrap();
+        assert_eq!(t_empty.text, "");
+
+        assert!(parse_stt_transcribe_response(400, r#"{"error":"invalid_wav"}"#).is_err());
+        assert!(parse_stt_transcribe_response(503, "").is_err());
+    }
+
+    #[test]
+    fn test_write_plugin_configs_to_dir_persists_stt_recording_mode() {
+        let dir = std::env::temp_dir().join(format!("muse_stt_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let setting_ptt = serde_json::json!({
+            "avatar_name": "ラッキー",
+            "stt": {
+                "enabled": true,
+                "endpoint_url": "http://127.0.0.1:8081",
+                "timeout_sec": 30,
+                "auto_send": false,
+                "recording_mode": "ptt",
+                "silence_auto_stop": true,
+                "ptt_key": "ControlRight"
+            }
+        });
+        let quotes = serde_json::json!({
+            "touch_reactions": ["テスト"]
+        });
+
+        write_plugin_configs_to_dir(&dir, &setting_ptt, &quotes).unwrap();
+
+        let saved_str = fs::read_to_string(dir.join("setting.json")).unwrap();
+        let saved_val: serde_json::Value = serde_json::from_str(&saved_str).unwrap();
+        assert_eq!(saved_val["avatar_name"], "ラッキー");
+        assert_eq!(saved_val["stt"]["recording_mode"], "ptt");
+        assert_eq!(saved_val["stt"]["silence_auto_stop"], true);
+        assert_eq!(saved_val["stt"]["ptt_key"], "ControlRight");
+
+        let saved_quotes_str = fs::read_to_string(dir.join("plugin").join("quotes.json")).unwrap();
+        let saved_quotes: serde_json::Value = serde_json::from_str(&saved_quotes_str).unwrap();
+        assert_eq!(saved_quotes["touch_reactions"][0], "テスト");
+
+        let mut setting_toggle = saved_val.clone();
+        setting_toggle["stt"]["recording_mode"] = serde_json::json!("toggle");
+        write_plugin_configs_to_dir(&dir, &setting_toggle, &saved_quotes).unwrap();
+
+        let reloaded_str = fs::read_to_string(dir.join("setting.json")).unwrap();
+        let reloaded_val: serde_json::Value = serde_json::from_str(&reloaded_str).unwrap();
+        assert_eq!(reloaded_val["stt"]["recording_mode"], "toggle");
+        assert_eq!(reloaded_val["stt"]["ptt_key"], "ControlRight");
+        assert_eq!(reloaded_val["avatar_name"], "ラッキー");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_session_webview_browser_args() {
+        let args = session_webview_browser_args();
+        assert_eq!(
+            args,
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
+        );
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        assert_eq!(tokens.len(), 4);
+        let unique: std::collections::HashSet<&str> = tokens.iter().copied().collect();
+        assert_eq!(unique.len(), tokens.len());
+    }
+
+    #[test]
+    fn test_power_resume_debounce_logic() {
+        assert!(should_accept_power_resume_event(0, 1_000, 10_000));
+        assert!(!should_accept_power_resume_event(1_000, 5_000, 10_000));
+        assert!(!should_accept_power_resume_event(1_000, 10_999, 10_000));
+        assert!(should_accept_power_resume_event(1_000, 11_000, 10_000));
+    }
+
+    #[test]
+    fn test_power_resume_retry_schedule() {
+        assert_eq!(plan_power_resume_retry_delay_ms(0), Some(3_000));
+        assert_eq!(plan_power_resume_retry_delay_ms(1), Some(4_000));
+        assert_eq!(plan_power_resume_retry_delay_ms(2), Some(8_000));
+        assert_eq!(plan_power_resume_retry_delay_ms(3), None);
+    }
+
+    #[test]
+    fn test_is_session_foreground_active() {
+        // 非表示・最小化は常に false（リカバリ許可）
+        assert!(!is_session_foreground_active(false, false, false, false));
+        assert!(!is_session_foreground_active(false, false, true, true));
+        assert!(!is_session_foreground_active(true, true, true, true));
+        // 表示されているが他ウィンドウの裏側（非フォーカス）は false（非表示と同格としてリカバリ許可）
+        assert!(!is_session_foreground_active(true, false, false, false));
+        // 表示中かつフォーカスあり（OS または DOM）のみ true（リロード抑止）
+        assert!(is_session_foreground_active(true, false, true, false));
+        assert!(is_session_foreground_active(true, false, false, true));
+        assert!(is_session_foreground_active(true, false, true, true));
+    }
+
+    #[test]
+    fn test_stale_generating_after_resume_detection() {
+        // 非表示・下書きなし・MCP待機なし・生成中継続・テキスト不変 => 固着と判定
+        assert!(is_stale_generating_after_resume(
+            Some("前回の返答"),
+            Some("前回の返答"),
+            true,
+            false,
+            false,
+            false
+        ));
+        // テキストが進捗している場合は固着ではない
+        assert!(!is_stale_generating_after_resume(
+            Some("生成中..."),
+            Some("生成中...さらに追記"),
+            true,
+            false,
+            false,
+            false
+        ));
+        // 表示中・下書きあり・MCP待機中は常に保護（false）
+        assert!(!is_stale_generating_after_resume(
+            Some("a"),
+            Some("a"),
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_stale_generating_after_resume(
+            Some("a"),
+            Some("a"),
+            true,
+            false,
+            true,
+            false
+        ));
+        assert!(!is_stale_generating_after_resume(
+            Some("a"),
+            Some("a"),
+            true,
+            false,
+            false,
+            true
+        ));
+    }
+}
