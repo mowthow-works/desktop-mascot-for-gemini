@@ -397,6 +397,9 @@ describe('main.js UI Logic & Regression Suite', () => {
   });
 
   it('ウェイク処理中 (isWakingForLiveQuotes) はスリープ復帰を検知しても自動リロードをスキップする (Issue #52)', async () => {
+    // Issue #3: 暫定無効化フラグ下でも Issue #52 のウェイク中自動リロード抑止ロジックを継続検証する
+    window.__GEMINI_TEST_OVERRIDE_ISSUE3_DISABLE__ = false;
+    try {
     const logs = [];
     let wakeResolve;
     let wakeCalled = false;
@@ -465,6 +468,9 @@ describe('main.js UI Logic & Regression Suite', () => {
     expect(logs.some((l) => l.event === 'reload_skipped' && l.detail.includes('guard=wake_in_progress'))).toBe(true);
 
     if (wakeResolve) wakeResolve({ sendResult: { success: true }, preWakeAssistant: '' });
+    } finally {
+      delete window.__GEMINI_TEST_OVERRIDE_ISSUE3_DISABLE__;
+    }
   });
 
   it('連続失敗フォールバック自動リロードは1エピソードにつき1回限りで、取得成功時にリセットされる (Issue #52)', async () => {
@@ -2055,6 +2061,150 @@ describe('main.js UI Logic & Regression Suite', () => {
     } finally {
       delete window.__MOCK_STT_RECORDER__;
       delete window.__LAST_STT_RECORDER_HOOK__;
+    }
+  });
+
+  it('Issue #3 暫定無効化: live_quotes.enabled=true かつ IDLE 超過でもライブつぶやきウェイクと固定 quotes 吹き出しが機能側で確実に止まること', async () => {
+    delete window.__GEMINI_TEST_OVERRIDE_ISSUE3_DISABLE__;
+    let wakeCalls = 0;
+
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'get_live_quotes') {
+        return {
+          items: [{ text: 'プール内のつぶやき', time_slot: 'morning', created_at: Date.now() }],
+          recent_shown: [],
+        };
+      }
+      if (cmd === 'get_avatar_video_pack') {
+        return { idle: '', waking: '', working: '', making_something: '', milestone_level_up: '', plugins: [], setting: {}, quotes: {} };
+      }
+      if (cmd === 'get_avatar_data_url') {
+        throw new Error('UNSUPPORTED_DOM: no video');
+      }
+      if (cmd === 'get_plugin_configs') {
+        return {
+          setting: {
+            idle_threshold_sec: 1,
+            action_interval_sec: 1,
+            default_action_duration_sec: 2,
+            bubble_display_duration_sec: 30,
+            sound_enabled: false,
+            live_quotes: {
+              enabled: true,
+              target_mode: 'main',
+              min_interval_min: 1,
+              daily_limit: 6,
+              quiet_hours_start: '03:00',
+              quiet_hours_end: '03:01',
+            },
+          },
+          quotes: {
+            default_idle_quotes: ['固定セリフA', '固定セリフB'],
+            time_specific_quotes: {
+              morning: ['朝の固定セリフ'],
+              afternoon: ['昼の固定セリフ'],
+              evening: ['夕方の固定セリフ'],
+              night: ['夜の固定セリフ'],
+            },
+          },
+        };
+      }
+      if (cmd === 'send_live_quotes_wake') {
+        wakeCalls += 1;
+        return { sendResult: { success: true }, preWakeAssistant: '' };
+      }
+      if (cmd === 'get_session_status') return { exists: true, visible: false };
+      if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
+      if (cmd === 'get_avatar_state') return { state: 'idle', statusText: '' };
+      return {};
+    });
+
+    const bubble = document.getElementById('mascot-bubble');
+    // 複数回の 3 秒ティックを進めてもウェイク送信・吹き出し表示のいずれも発生しないこと
+    for (let i = 0; i < 6; i++) {
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(wakeCalls).toBe(0);
+      expect(bubble.classList.contains('hidden')).toBe(true);
+    }
+  });
+
+  it('Issue #3 根本修正: avatarVideoPack が null（動画未配置）でも IDLE 発火後にロックと action_interval_sec が機能し、間隔内に 2 回目が発火しないこと', async () => {
+    window.__GEMINI_TEST_OVERRIDE_ISSUE3_DISABLE__ = false;
+    try {
+      // 動画パック未配置（avatarVideoPack === null）の初期状態を再現するため DOM を再初期化
+      document.body.innerHTML = indexHtml.match(/<body[^>]*>([\s\S]*)<\/body>/i)[1];
+      document.body.className = 'mode-mascot';
+
+      invokeMock.mockImplementation(async (cmd) => {
+        if (cmd === 'get_gadget_config') {
+          return {
+            size_mode: 'mascot',
+            mascot_scale: 'standard',
+            mascot_bubble_on_left: true,
+            message_limit: 5,
+            avatar_name: 'Gemini',
+          };
+        }
+        if (cmd === 'get_avatar_video_pack') {
+          return { idle: '', waking: '', working: '', making_something: '', milestone_level_up: '', plugins: [], setting: {}, quotes: {} };
+        }
+        if (cmd === 'get_avatar_data_url') {
+          throw new Error('UNSUPPORTED_DOM: no video');
+        }
+        if (cmd === 'get_live_quotes') {
+          return { items: [], recent_shown: [] };
+        }
+        if (cmd === 'get_plugin_configs') {
+          return {
+            setting: {
+              idle_threshold_sec: 1,
+              action_interval_sec: 60,
+              default_action_duration_sec: 5,
+              bubble_display_duration_sec: 30,
+              sound_enabled: false,
+              live_quotes: { enabled: false },
+            },
+            quotes: {
+              default_idle_quotes: ['独り言テスト1', '独り言テスト2'],
+              time_specific_quotes: {
+                morning: ['独り言テスト朝'],
+                afternoon: ['独り言テスト昼'],
+                evening: ['独り言テスト夕'],
+                night: ['独り言テスト夜'],
+              },
+            },
+          };
+        }
+        if (cmd === 'get_session_status') return { exists: true, visible: false };
+        if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
+        if (cmd === 'get_avatar_state') return { state: 'idle', statusText: '' };
+        return {};
+      });
+
+      const fn = new Function(mainJs);
+      fn();
+      window.dispatchEvent(new Event('DOMContentLoaded'));
+      await vi.advanceTimersByTimeAsync(100);
+
+      const bubble = document.getElementById('mascot-bubble');
+      // 1回目の 3 秒ティックで idle_threshold_sec (1秒) 超過により 1 回だけ発火する
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(bubble.classList.contains('hidden')).toBe(false);
+
+      // 吹き出しを明示的に閉じて、ロック期間(5秒)＋クールダウン期間(60秒)中の複数ティックで再発火しないことを確認
+      document.getElementById('btn-bubble-close').click();
+      expect(bubble.classList.contains('hidden')).toBe(true);
+
+      for (let i = 0; i < 10; i++) {
+        await vi.advanceTimersByTimeAsync(3100);
+        expect(bubble.classList.contains('hidden')).toBe(true);
+      }
+
+      // 合計 31 秒経過後さらに 40 秒進めて action_interval_sec (60秒) を超えると、正常に次回が発火できる
+      await vi.advanceTimersByTimeAsync(40000);
+      expect(bubble.classList.contains('hidden')).toBe(false);
+    } finally {
+      delete window.__GEMINI_TEST_OVERRIDE_ISSUE3_DISABLE__;
     }
   });
 });

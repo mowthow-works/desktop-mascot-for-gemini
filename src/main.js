@@ -2392,6 +2392,26 @@ let videoQuotesConfigMap = {};
 // ==========================================
 // ライブつぶやき生成（ウェイク方式）プール管理 (Issue #37)
 // ==========================================
+// Issue #3: Phase 2 完了までライブつぶやきおよび IDLE 独り言（固定 quotes の吹き出し表示を含む）を
+// 設定値の既定変更ではなく機能側で暫定無効化する。
+// 再有効化は Phase 2 完了後、Issue #1 Phase 3 のライブつぶやき動作確認をもって行う。
+const LIVE_QUOTES_TEMP_DISABLED = true;
+const IDLE_MONOLOGUE_TEMP_DISABLED = true;
+
+function isLiveQuotesTempDisabled() {
+  if (typeof window !== 'undefined' && window.__GEMINI_TEST_OVERRIDE_ISSUE3_DISABLE__ === false) {
+    return false;
+  }
+  return LIVE_QUOTES_TEMP_DISABLED;
+}
+
+function isIdleMonologueTempDisabled() {
+  if (typeof window !== 'undefined' && window.__GEMINI_TEST_OVERRIDE_ISSUE3_DISABLE__ === false) {
+    return false;
+  }
+  return IDLE_MONOLOGUE_TEMP_DISABLED;
+}
+
 const LIVE_QUOTES_FENCE = '\x60\x60\x60';
 let liveQuotesPool = {
   items: [],
@@ -2485,6 +2505,8 @@ async function saveLiveQuotesPool() {
 }
 
 function consumeOneLiveQuote() {
+  // Issue #3: Phase 2 完了・Issue #1 Phase 3 動作確認まで暫定無効化
+  if (isLiveQuotesTempDisabled()) return null;
   pruneExpiredLiveQuotes();
   if (!liveQuotesPool.items || liveQuotesPool.items.length === 0) {
     return null;
@@ -2594,6 +2616,9 @@ function buildLiveQuotesWakePrompt(batchCount, timeSlot) {
 }
 
 async function maybeTriggerLiveQuotesWake() {
+  // Issue #3: Phase 2 完了・Issue #1 Phase 3 動作確認まで暫定無効化
+  if (isLiveQuotesTempDisabled()) return;
+
   const lq = pluginSettings.live_quotes;
   // 1. 機能が有効である
   if (!lq || lq.enabled !== true) return;
@@ -3062,15 +3087,14 @@ async function loadAvatar(forceRefresh = false) {
 
 function setAvatarState(targetState, options = {}) {
   const { durationMs = 0, force = false, lockDuration = false } = options;
-  if (!avatarVideoPack) return;
-  const newSrc = avatarVideoPack[targetState];
-  if (!newSrc) return;
 
   // 特殊アクション（タッチや3分放置アクション）ロック中は、強制指定以外の上書きを抑制
   if (isSpecialActionLocked && !force) {
     return;
   }
 
+  // Issue #3 根本修正: 動画パック未配置 (avatarVideoPack === null) でもロック・自動復帰タイマー・
+  // lastPluginActionEndTime の更新を先に行い、checkIdleAction() の 3 秒無限ループ再発を防ぐ
   // ロック時間の更新
   if (lockDuration && durationMs > 0) {
     isSpecialActionLocked = true;
@@ -3104,12 +3128,16 @@ function setAvatarState(targetState, options = {}) {
     }, durationMs);
   }
 
-  // すでに同じステートの動画を再生中の場合は、絶対に <video> スロット切替・再読込を行わない（ちらつき防止）
+  // すでに同じステートの場合は、絶対に <video> スロット切替・再読込を行わない（ちらつき防止）
   if (currentAvatarState === targetState) {
     return;
   }
 
   currentAvatarState = targetState;
+
+  if (!avatarVideoPack) return;
+  const newSrc = avatarVideoPack[targetState];
+  if (!newSrc) return;
 
   // スロット切り替え（A <-> B）500ms クロスフェード (Issue #31 競合・黒画面対策)
   const nextSlotId = currentActiveSlot === 'a' ? 'b' : 'a';
@@ -3176,6 +3204,10 @@ function ensureActiveAvatarSlot() {
 
 // 放置時間・時間帯に応じた「気まぐれアクション（plugin フォルダ内動画の条件付きランダムピックアップ）」
 function checkIdleAction() {
+  // Issue #3: Phase 2 完了・Issue #1 Phase 3 動作確認まで暫定無効化（固定 quotes 吹き出し表示含む）
+  if (isIdleMonologueTempDisabled()) {
+    return;
+  }
   if (isSessionVisible || currentAvatarState !== 'idle' || isSpecialActionLocked) {
     return;
   }
