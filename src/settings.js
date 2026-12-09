@@ -21,7 +21,7 @@ const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async (cmd, arg
         default_duration_sec: 30,
         bubble_display_duration_sec: 30,
         touch_reaction_duration_sec: 8,
-        avatar_name: "ラッキー"
+        avatar_name: "Gemini"
       },
       quotes: {
         touch_reactions: [
@@ -499,7 +499,7 @@ async function loadConfigs() {
     };
 
     // タイマー・基本設定のバインド
-    if (inputAvatarName) inputAvatarName.value = currentSetting.avatar_name || 'ラッキー';
+    if (inputAvatarName) inputAvatarName.value = currentSetting.avatar_name || 'Gemini';
     if (inputIdleThreshold) inputIdleThreshold.value = currentSetting.idle_threshold_sec ?? 180;
     if (inputActionInterval) inputActionInterval.value = currentSetting.action_interval_sec ?? 180;
     if (inputDefaultDuration) inputDefaultDuration.value = currentSetting.default_duration_sec ?? 30;
@@ -559,6 +559,9 @@ async function loadConfigs() {
         }
         if (toggleUpdateNotifyEnabled) {
           toggleUpdateNotifyEnabled.checked = gConfig.update_notify_enabled !== false;
+        }
+        if (inputAvatarName && typeof gConfig.avatar_name === 'string' && gConfig.avatar_name.trim()) {
+          inputAvatarName.value = gConfig.avatar_name.trim();
         }
         if (inputDefaultSessionUrl) {
           inputDefaultSessionUrl.value = typeof gConfig.default_session_url === 'string'
@@ -2645,6 +2648,11 @@ btnSave.addEventListener('click', async () => {
 
     if (toggleUpdateNotifyEnabled) {
       await invoke('set_update_notify_enabled', { enabled: toggleUpdateNotifyEnabled.checked });
+    }
+
+    if (inputAvatarName) {
+      const nextAvatarName = inputAvatarName.value.trim() || 'Gemini';
+      await invoke('set_avatar_name', { name: nextAvatarName });
     }
 
     if (inputDefaultSessionUrl) {

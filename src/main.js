@@ -4518,11 +4518,21 @@ window.addEventListener('DOMContentLoaded', async () => {
     // GUI設定画面で設定が保存された際のホットリロード即時反映 (Issue #13, #80)
     window.__TAURI__.event.listen('settings-updated', () => {
       refreshPluginConfigs();
+      loadAvatar(true);
       loadLipsyncPack();
     });
     // マスコットのスケール変更イベントを受信 (Issue #25)
     window.__TAURI__.event.listen('mascot-scale-changed', (event) => {
       applyMascotScale(event.payload);
+    });
+    // アバター名変更イベントを受信してネームプレートを即時更新
+    window.__TAURI__.event.listen('avatar-name-changed', (event) => {
+      const nextName = (typeof event?.payload === 'string' && event.payload.trim()) ? event.payload.trim() : 'Gemini';
+      if (avatarNameTextEl) {
+        avatarNameTextEl.textContent = nextName;
+      } else if (avatarNameEl) {
+        avatarNameEl.textContent = nextName;
+      }
     });
     // セッション画面リロード完了イベントを受信（手動トレイ操作等）(Issue #52)
     window.__TAURI__.event.listen('session-reloaded', (event) => {

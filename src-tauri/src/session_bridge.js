@@ -45,10 +45,8 @@ const SELECTORS = {
   ],
   thinkingIndicators: [
     '.thinking-dots-animation',
-    '.model-response-text.processing-state-visible',
-    'thinking-overlay',
-    'model-thoughts[aria-busy="true"]',
-    '[data-test-id*="thinking" i]'
+    'thinking-overlay[aria-busy="true"]',
+    'model-thoughts[aria-busy="true"]'
   ],
   toolIndicators: [
     '[class*="tool-call" i]',
@@ -83,11 +81,29 @@ function queryAllFirst(candidates, root = document) {
 }
 
 function isElementVisible(el) {
-  if (!el || el.hidden) return false;
-  if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
-  if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
-  const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
-  if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+  if (!el) return false;
+  let curr = el;
+  while (curr && curr.nodeType === 1) {
+    if (curr.hidden) return false;
+    if (curr.getAttribute && curr.getAttribute('aria-hidden') === 'true') return false;
+    if (curr.style && (curr.style.display === 'none' || curr.style.visibility === 'hidden')) return false;
+    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(curr) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
+    if (curr === document.body) break;
+    curr = curr.parentElement;
+  }
+  // 実ブラウザ（WebView2 等）でレイアウトが計算されている場合は 0x0 要素を不可視扱いする
+  if (
+    typeof el.getBoundingClientRect === 'function' &&
+    document.body &&
+    typeof document.body.getBoundingClientRect === 'function'
+  ) {
+    const bodyRect = document.body.getBoundingClientRect();
+    if (bodyRect.width > 0 || bodyRect.height > 0) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    }
+  }
   return true;
 }
 
@@ -279,34 +295,54 @@ function isInjectedTextPreserved(editor, expectedText) {
 }
 
 /**
- * Trusted Types 安全なエディタ内容クリア（innerHTML を使用しない）
+ * キャレットをエディタ内へ維持したまま選択・クリアする（Quill の Selection を壊さないため removeChild は使わない）
  */
-function clearEditorContent(editor) {
+function focusAndSelectEditorContent(editor) {
   try {
     if (typeof editor.focus === 'function') {
       editor.focus({ preventScroll: true });
     }
-    if (typeof document.execCommand === 'function') {
-      document.execCommand('selectAll', false, null);
+    if (typeof window.getSelection === 'function' && typeof document.createRange === 'function') {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
+  } catch (_) {}
+}
+
+/**
+ * Trusted Types 安全なエディタ内容クリア（Tier 3 DOM 直接構築時のみノードを除去）
+ */
+function clearEditorContent(editor, removeNodes = false) {
+  focusAndSelectEditorContent(editor);
+  try {
+    if (readEditorText(editor).length > 0 && typeof document.execCommand === 'function') {
       document.execCommand('delete', false, null);
     }
   } catch (_) {}
-  while (editor.firstChild) {
-    editor.removeChild(editor.firstChild);
+  if (removeNodes) {
+    while (editor.firstChild) {
+      editor.removeChild(editor.firstChild);
+    }
   }
 }
 
 /**
- * Quill エディタへ長文＋改行＋コードブロックを安全に注入する（3段フォールバック）
- * 1) execCommand('insertText') ＋ 反映検証
- * 2) ClipboardEvent('paste') + DataTransfer('text/plain') 合成 ＋ 反映検証
- * 3) Trusted Types 安全な <p> ノード構築 ＋ input イベント発火
+ * Quill エディタへ長文＋改行＋コードブロックを安全に注入する（非同期検証付き 3 段フォールバック）
+ * 1) execCommand('insertText') ＋ 30ms 待機後の反映検証（Quill の非同期 DOM 更新を考慮）
+ * 2) ClipboardEvent('paste') + DataTransfer('text/plain') 合成 ＋ 60ms 待機後の反映検証（二重入力防止）
+ * 3) Trusted Types 安全な <p> ノード構築 ＋ input イベント発火（jsdom / 最終フォールバック）
  */
-function injectTextIntoGeminiEditor(editor, text) {
+async function injectTextIntoGeminiEditor(editor, text) {
   const normalized = text.replace(/\r\n/g, '\n');
 
-  // Tier 1: execCommand('insertText')
-  clearEditorContent(editor);
+  // Tier 1: execCommand('insertText') — キャレットを維持したまま実行
+  clearEditorContent(editor, false);
+  focusAndSelectEditorContent(editor);
   let inserted = false;
   try {
     if (typeof document.execCommand === 'function') {
@@ -315,13 +351,17 @@ function injectTextIntoGeminiEditor(editor, text) {
   } catch (_) {
     inserted = false;
   }
-  if (inserted && isInjectedTextPreserved(editor, normalized)) {
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
+  if (inserted) {
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  if (isInjectedTextPreserved(editor, normalized)) {
     return 'execCommand';
   }
 
-  // Tier 2: ClipboardEvent('paste') 合成
-  clearEditorContent(editor);
+  // Tier 2: ClipboardEvent('paste') 合成 — Quill の非同期 paste 反映を待ってから判定（二重入力防止）
+  clearEditorContent(editor, false);
+  focusAndSelectEditorContent(editor);
+  let dispatchedPaste = false;
   try {
     if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
       const dt = new DataTransfer();
@@ -332,15 +372,18 @@ function injectTextIntoGeminiEditor(editor, text) {
         clipboardData: dt
       });
       editor.dispatchEvent(pasteEvent);
+      dispatchedPaste = true;
     }
   } catch (_) {}
+  if (dispatchedPaste) {
+    await new Promise((r) => setTimeout(r, 60));
+  }
   if (isInjectedTextPreserved(editor, normalized)) {
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
     return 'paste';
   }
 
-  // Tier 3: Trusted Types 安全な <p> 行ノード構築（jsdom・フォールバック用）
-  clearEditorContent(editor);
+  // Tier 3: Trusted Types 安全な <p> 行ノード構築（Tier 1/2 で一切反映されなかった場合のみ実行）
+  clearEditorContent(editor, true);
   const lines = normalized.split('\n');
   for (const line of lines) {
     const p = document.createElement('p');
@@ -701,7 +744,7 @@ window.__GEMINI_BRIDGE__ = {
       window.dispatchEvent(new Event('online'));
     } catch (_) {}
 
-    const injectMethod = injectTextIntoGeminiEditor(editor, text);
+    const injectMethod = await injectTextIntoGeminiEditor(editor, text);
 
     const postInjectWaitMs = Math.max(10, Number(options?.postInjectWaitMs) || 180);
     await new Promise((r) => setTimeout(r, postInjectWaitMs));

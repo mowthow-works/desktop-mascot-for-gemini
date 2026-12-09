@@ -2742,6 +2742,23 @@ async fn open_in_browser(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_avatar_name(app: AppHandle, name: String) -> Result<String, String> {
+    let trimmed = name.trim();
+    let effective = if trimmed.is_empty() {
+        default_avatar_name()
+    } else {
+        trimmed.chars().take(24).collect::<String>()
+    };
+    update_config_internal(&app, |cfg| {
+        cfg.avatar_name = effective.clone();
+    });
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("avatar-name-changed", &effective);
+    }
+    Ok(effective)
+}
+
+#[tauri::command]
 fn set_default_session_url(app: AppHandle, url: String) -> Result<String, String> {
     let normalized = validate_and_normalize_default_session_url(&url)?;
     let updated = update_config_internal(&app, |cfg| {
@@ -5108,6 +5125,7 @@ pub fn run() {
             toggle_minimize_restore,
             save_current_window_position,
             open_in_browser,
+            set_avatar_name,
             set_default_session_url,
             open_or_show_session,
             hide_session,

@@ -154,6 +154,25 @@ describe('session_bridge.js Gemini Web DOM & Guardrails Suite (Phase 2)', () => 
     expect(st.state).toBe('working');
     dots.remove();
 
+    // 4b. 応答完了後に残存する素の <thinking-overlay>・.processing-state-visible・親非表示要素では working に張り付かないこと
+    const residual = document.createElement('thinking-overlay');
+    document.body.appendChild(residual);
+    const completedResp = document.createElement('div');
+    completedResp.className = 'model-response-text has-thoughts processing-state-visible';
+    document.body.appendChild(completedResp);
+    const hiddenParent = document.createElement('div');
+    hiddenParent.style.display = 'none';
+    const hiddenDots = document.createElement('div');
+    hiddenDots.className = 'thinking-dots-animation';
+    hiddenParent.appendChild(hiddenDots);
+    document.body.appendChild(hiddenParent);
+    st = await window.__GEMINI_BRIDGE__.getAvatarState();
+    expect(st.state).toBe('idle');
+    expect(st.session_state).toBe('ready');
+    residual.remove();
+    completedResp.remove();
+    hiddenParent.remove();
+
     // 5. 送信直後 (2.5秒以内) -> waking
     window.__GEMINI_LAST_SENT_AT__ = Date.now();
     st = await window.__GEMINI_BRIDGE__.getAvatarState();
@@ -254,6 +273,63 @@ describe('session_bridge.js Gemini Web DOM & Guardrails Suite (Phase 2)', () => 
       })
     ).rejects.toThrow(/SEND_VERIFY_FAILED/);
     expect(clickCount).toBe(1);
+  });
+
+  it('sendMessage: Quill の非同期 paste 反映を待ってから判定し、Tier 3 と競合して本文が 2 重入力されないこと', async () => {
+    document.body.innerHTML = `
+      <div class="ql-editor ql-blank" role="textbox" contenteditable="true"><p><br></p></div>
+      <button aria-label="プロンプトを送信" id="send-btn">送信</button>
+    `;
+
+    const origDataTransfer = window.DataTransfer;
+    const origClipboardEvent = window.ClipboardEvent;
+    window.DataTransfer = class MockDataTransfer {
+      constructor() { this.map = {}; }
+      setData(k, v) { this.map[k] = v; }
+      getData(k) { return this.map[k] || ''; }
+    };
+    window.ClipboardEvent = class MockClipboardEvent extends Event {
+      constructor(type, init = {}) {
+        super(type, init);
+        this.clipboardData = init.clipboardData;
+      }
+    };
+
+    try {
+      const editor = document.querySelector('div.ql-editor');
+      const sendBtn = document.getElementById('send-btn');
+      let sentText = '';
+
+      // Quill 同様に paste イベントを 15ms 遅延で非同期反映するリスナーを再現
+      editor.addEventListener('paste', (e) => {
+        const pasted = e.clipboardData?.getData('text/plain') || '';
+        setTimeout(() => {
+          const p = document.createElement('p');
+          p.textContent = pasted;
+          editor.appendChild(p);
+        }, 15);
+      });
+
+      sendBtn.addEventListener('click', () => {
+        sentText = Array.from(editor.querySelectorAll('p'))
+          .map((p) => p.textContent || '')
+          .filter(Boolean)
+          .join('\n');
+        while (editor.firstChild) editor.removeChild(editor.firstChild);
+      });
+
+      const res = await window.__GEMINI_BRIDGE__.sendMessage('明日の天気は？', {
+        postInjectWaitMs: 10,
+        verifyIntervalMs: 10,
+        verifyTimeoutMs: 500
+      });
+      expect(res.success).toBe(true);
+      expect(res.injectMethod).toBe('paste');
+      expect(sentText).toBe('明日の天気は？');
+    } finally {
+      window.DataTransfer = origDataTransfer;
+      window.ClipboardEvent = origClipboardEvent;
+    }
   });
 
   it('getMessagesMeta (limit 超過): limit を超える件数でも総件数と末尾インデックスを正確に返す', async () => {
