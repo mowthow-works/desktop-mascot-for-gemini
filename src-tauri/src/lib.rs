@@ -2022,6 +2022,22 @@ async fn get_chat_messages(
 }
 
 #[tauri::command]
+async fn get_chat_messages_meta(
+    app: AppHandle,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    let session = ensure_session_window(&app)?;
+    let msg_limit = limit.unwrap_or(5);
+    run_bridge_action(
+        &session,
+        "get_messages_meta",
+        &serde_json::json!({ "limit": msg_limit, "includeMessages": true }),
+        8000,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn inspect_latest_message(app: AppHandle) -> Result<serde_json::Value, String> {
     let session = ensure_session_window(&app)?;
     let res = run_bridge_action(&session, "inspect_latest", &serde_json::json!({}), 20000).await;
@@ -2094,7 +2110,7 @@ async fn send_chat_message(
         &session,
         "send_message",
         &serde_json::json!({ "text": text }),
-        8000,
+        12000,
     )
     .await
 }
@@ -5032,6 +5048,7 @@ pub fn run() {
             close_settings_window,
             get_avatar_state,
             get_chat_messages,
+            get_chat_messages_meta,
             inspect_latest_message,
             send_chat_message,
             get_usage_limit,

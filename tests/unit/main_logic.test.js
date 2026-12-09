@@ -2076,6 +2076,107 @@ describe('main.js UI Logic & Regression Suite', () => {
     }
   });
 
+  it('Issue #1 Phase 2: classifyPathnameTransition が新規チャット初回遷移を継続扱いし、スレッド切替・アカウント切替 (/u/<n>) を switched と判定すること', () => {
+    const { classifyPathnameTransition } = window.__GEMINI_MAIN_HELPERS__;
+    expect(typeof classifyPathnameTransition).toBe('function');
+
+    // 同一パス
+    expect(classifyPathnameTransition('/app', '/app')).toBe('same');
+    expect(classifyPathnameTransition('/app/abc/', '/app/abc')).toBe('same');
+
+    // 新規画面 -> 初回送信後のチャット ID 付き URL（同一アカウント内）は継続扱い
+    expect(classifyPathnameTransition('/app', '/app/01c13dcbd3e0e4c8')).toBe('initial_thread_created');
+    expect(classifyPathnameTransition('/u/0/app', '/u/0/app/01c13dcbd3e0e4c8')).toBe('initial_thread_created');
+    expect(classifyPathnameTransition('/gem/review-gem', '/gem/review-gem/chat-1')).toBe('initial_thread_created');
+    expect(classifyPathnameTransition('/u/2/gem/review-gem', '/u/2/gem/review-gem/chat-1')).toBe('initial_thread_created');
+
+    // 別スレッド切替・新規画面戻り・別 Gem は switched
+    expect(classifyPathnameTransition('/app/chat-1', '/app/chat-2')).toBe('switched');
+    expect(classifyPathnameTransition('/app/chat-1', '/app')).toBe('switched');
+    expect(classifyPathnameTransition('/gem/gem-a/chat-1', '/gem/gem-a/chat-2')).toBe('switched');
+    expect(classifyPathnameTransition('/gem/gem-a', '/gem/gem-b')).toBe('switched');
+    expect(classifyPathnameTransition('/gem/gem-a', '/app/chat-1')).toBe('switched');
+
+    // アカウント接頭辞 (/u/<n>) 違いは同一チャット ID や初回遷移形でも必ず switched
+    expect(classifyPathnameTransition('/u/0/app/chat-1', '/u/1/app/chat-1')).toBe('switched');
+    expect(classifyPathnameTransition('/u/0/app', '/u/1/app/chat-1')).toBe('switched');
+    expect(classifyPathnameTransition('/app', '/u/0/app/chat-1')).toBe('switched');
+    expect(classifyPathnameTransition('/u/0/gem/gem-a', '/u/1/gem/gem-a/chat-1')).toBe('switched');
+  });
+
+  it('Issue #1 Phase 2: スレッド切替ガードは /app -> /app/<id> の初回返信を取りこぼさず、別スレッド切替時のみ通知・未読・TTSをスキップすること', async () => {
+    let currentMeta = { pathname: '/app', messages: [] };
+    let ttsCalls = 0;
+
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'get_chat_messages_meta') return currentMeta;
+      if (cmd === 'get_session_status') return { exists: true, visible: false };
+      if (cmd === 'get_avatar_state') return { state: 'idle', statusText: '待機中' };
+      if (cmd === 'get_plugin_configs') {
+        return {
+          setting: { sound_enabled: false, tts: { enabled: true, endpoint_url: 'http://127.0.0.1:8080/tts' } },
+          quotes: {},
+        };
+      }
+      if (cmd === 'synthesize_tts_audio') {
+        ttsCalls += 1;
+        return 'data:audio/wav;base64,UklGRg==';
+      }
+      return {};
+    });
+
+    // 1. /app 空スレッドで初回同期
+    await vi.advanceTimersByTimeAsync(2000);
+    const bubble = document.getElementById('mascot-bubble');
+    const unread = document.getElementById('unread-badge');
+    expect(bubble.classList.contains('hidden')).toBe(true);
+    expect(unread.classList.contains('hidden')).toBe(true);
+
+    // 2. /app -> /app/chat-first へ初回遷移＋初回返信到着 -> 取りこぼさず吹き出し・未読が反応すること
+    currentMeta = {
+      pathname: '/app/chat-first',
+      messages: [
+        { role: 'user', text: 'こんにちは' },
+        { role: 'assistant', text: '初回返信です！' },
+      ],
+    };
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(bubble.classList.contains('hidden')).toBe(false);
+    expect(unread.textContent).toBe('1');
+
+    // 吹き出しを閉じ、未読もクリア
+    document.getElementById('btn-bubble-close').click();
+    const ttsCallsBeforeSwitch = ttsCalls;
+
+    // 3. /app/chat-first -> /app/chat-second へ別スレッド切替 -> 通知・未読・TTS スキップ
+    currentMeta = {
+      pathname: '/app/chat-second',
+      messages: [
+        { role: 'assistant', text: '別スレッドの過去返信です' },
+      ],
+    };
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(bubble.classList.contains('hidden')).toBe(true);
+    expect(unread.textContent).toBe('1');
+    expect(ttsCalls).toBe(ttsCallsBeforeSwitch);
+  });
+
+  it('Issue #1 Phase 2: mcp-job-completed イベント受信時に milestone_level_up 状態へ遷移すること', async () => {
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(typeof eventListeners['mcp-job-completed']).toBe('function');
+
+    const videoA = document.getElementById('avatar-video-a');
+    const videoB = document.getElementById('avatar-video-b');
+    const beforeSrcA = videoA.src;
+    const beforeSrcB = videoB.src;
+
+    eventListeners['mcp-job-completed']({ payload: 'job-123' });
+    await vi.advanceTimersByTimeAsync(50);
+
+    // 動画スロットが milestone_level_up へ切り替わっていること
+    expect(videoA.src !== beforeSrcA || videoB.src !== beforeSrcB).toBe(true);
+  });
+
   it('Issue #3 暫定無効化: live_quotes.enabled=true かつ IDLE 超過でもライブつぶやきウェイクと固定 quotes 吹き出しが機能側で確実に止まること', async () => {
     let wakeCalls = 0;
 

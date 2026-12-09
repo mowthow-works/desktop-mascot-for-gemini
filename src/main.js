@@ -119,6 +119,7 @@ let currentLimit = 5;
 let lastSeenAssistantText = null;
 let pendingAssistantText = null;
 let assistantCommitTimer = null;
+let lastObservedChatPathname = null;
 let lastKnownAvatarBlobUrl = null;
 let typingTimer = null;
 let autoHideTimer = null;
@@ -3349,25 +3350,118 @@ async function syncAvatarStateWithMuse() {
 }
 
 // ==========================================
-// 2. チャットスレッド (R2)
+// 2. チャットスレッド (R2) ＆ スレッド切替ガード (Issue #1 Phase 2)
 // ==========================================
+function parseGeminiPathname(rawPath) {
+  const cleaned = String(rawPath || '').trim().split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+  const match = cleaned.match(/^(\/u\/\d+)(\/.*|$)/);
+  if (match) {
+    return {
+      accountPrefix: match[1],
+      rest: match[2] || '/'
+    };
+  }
+  return {
+    accountPrefix: '',
+    rest: cleaned
+  };
+}
+
+/**
+ * Gemini Web の pathname 遷移を分類する純粋関数 (Issue #1 Phase 2)
+ * - 'same': 同一パス
+ * - 'initial_thread_created': 新規画面 (/app, /gem/<gem_id>) → 初回送信後のチャット ID 付き URL への同一アカウント内遷移（継続扱い）
+ * - 'switched': 別スレッド切替・アカウント切替 (/u/<n> 違い)・新規チャット戻り等（通知/未読/TTS スキップ＋再同期）
+ */
+function classifyPathnameTransition(prevPathname, nextPathname) {
+  const prev = parseGeminiPathname(prevPathname);
+  const next = parseGeminiPathname(nextPathname);
+
+  if (prev.accountPrefix === next.accountPrefix && prev.rest === next.rest) {
+    return 'same';
+  }
+  // アカウント接頭辞 (/u/<n>) が異なる場合は常に別セッション扱い（再同期スキップ側へ倒す）
+  if (prev.accountPrefix !== next.accountPrefix) {
+    return 'switched';
+  }
+  // /app -> /app/<chat_id>
+  if (prev.rest === '/app' && /^\/app\/[^/]+$/.test(next.rest)) {
+    return 'initial_thread_created';
+  }
+  // /gem/<gem_id> -> /gem/<gem_id>/<chat_id>
+  if (/^\/gem\/[^/]+$/.test(prev.rest)) {
+    const prefix = `${prev.rest}/`;
+    if (next.rest.startsWith(prefix)) {
+      const chatId = next.rest.slice(prefix.length);
+      if (chatId.length > 0 && !chatId.includes('/')) {
+        return 'initial_thread_created';
+      }
+    }
+  }
+  return 'switched';
+}
+
+if (typeof window !== 'undefined') {
+  window.__GEMINI_MAIN_HELPERS__ = Object.assign(window.__GEMINI_MAIN_HELPERS__ || {}, {
+    classifyPathnameTransition
+  });
+}
+
 async function loadChatMessages() {
   if (isNavigatingForWake) return;
   chatSyncIndicator.classList.add('syncing');
   try {
-    const messages = await invoke('get_chat_messages', { limit: currentLimit });
+    let messages = null;
+    let nextPathname = null;
+    try {
+      const meta = await invoke('get_chat_messages_meta', { limit: currentLimit });
+      if (meta && typeof meta === 'object' && Array.isArray(meta.messages)) {
+        messages = meta.messages;
+        if (typeof meta.pathname === 'string' && meta.pathname.trim()) {
+          nextPathname = meta.pathname.trim();
+        }
+      }
+    } catch (_) {}
+
+    if (!Array.isArray(messages)) {
+      messages = await invoke('get_chat_messages', { limit: currentLimit });
+    }
     if (isNavigatingForWake) return;
     if (!isWakingForLiveQuotes) {
       renderMessages(messages);
     }
 
+    const assistantMsgs = Array.isArray(messages) ? messages.filter(m => m.role === 'assistant') : [];
+    const latestAssistantObj = assistantMsgs.length > 0 ? assistantMsgs[assistantMsgs.length - 1] : null;
+    const latestAssistant = latestAssistantObj ? latestAssistantObj.text : null;
+    const latestOptions = latestAssistantObj ? (latestAssistantObj.options || []) : [];
+
+    // スレッド切替ガード: pathname 変化時は新着通知・未読・TTS をスキップしてベースライン再同期
+    // （ただし同一アカウント内の /app -> /app/<chat_id>, /gem/<gem_id> -> /gem/<gem_id>/<chat_id> は継続扱い）
+    let threadSwitched = false;
+    if (nextPathname) {
+      if (lastObservedChatPathname === null) {
+        lastObservedChatPathname = nextPathname;
+      } else {
+        const transition = classifyPathnameTransition(lastObservedChatPathname, nextPathname);
+        lastObservedChatPathname = nextPathname;
+        if (transition === 'switched') {
+          threadSwitched = true;
+          if (assistantCommitTimer) {
+            clearTimeout(assistantCommitTimer);
+            assistantCommitTimer = null;
+          }
+          cancelPendingTtsDebounce();
+          pendingAssistantText = null;
+          lastSeenAssistantText = latestAssistant ?? '';
+          lastCommittedAssistantText = latestAssistant ?? '';
+        }
+      }
+    }
+
     // 新着アシスタントメッセージの検知 & 会話連動のアバター状態同期
-    if (messages && messages.length > 0) {
-      const assistantMsgs = messages.filter(m => m.role === 'assistant');
-      const latestAssistantObj = assistantMsgs.length > 0 ? assistantMsgs[assistantMsgs.length - 1] : null;
-      const latestAssistant = latestAssistantObj ? latestAssistantObj.text : null;
-      const latestOptions = latestAssistantObj ? (latestAssistantObj.options || []) : [];
-      if (latestAssistant) {
+    if (!threadSwitched) {
+      if (messages && messages.length > 0 && latestAssistant) {
         if (lastSeenAssistantText === null) {
           // 初回起動時: 過去の最新メッセージを記録するのみ（初回起動でいきなり過去ログをタイピングしない）
           lastSeenAssistantText = latestAssistant;
@@ -3403,6 +3497,10 @@ async function loadChatMessages() {
             renderMascotOptions(latestOptions);
           }
         }
+      } else if (lastSeenAssistantText === null) {
+        // 新規チャット (/app 等) の空スレッドで初回同期完了した場合もベースライン確定とし、
+        // /app -> /app/<chat_id> 後の初回返信を取りこぼさないようにする
+        lastSeenAssistantText = '';
       }
     }
 
@@ -4457,6 +4555,11 @@ window.addEventListener('DOMContentLoaded', async () => {
       if (!isReloadingSession && payload.executed && payload.ready) {
         loadUsageLimit(true, { skipFallbackReload: true });
       }
+    });
+    // MCP ジョブ完了イベント受信時のみ milestone_level_up 演出を発火 (Issue #1 Phase 2)
+    window.__TAURI__.event.listen('mcp-job-completed', () => {
+      recordInteraction();
+      setAvatarState('milestone_level_up', { durationMs: 4000, lockDuration: true, force: true });
     });
     // アップデート通知設定変更イベントを受信 (Issue #70)
     window.__TAURI__.event.listen('update-notify-config-changed', (event) => {
