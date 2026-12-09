@@ -1095,6 +1095,10 @@ body.mode-mascot .avatar-name.refreshing {
   border-radius: 5px;
   padding: 1px 4px;
   line-height: 1.1;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   transition: color 0.3s ease, background 0.3s ease;
 }
 

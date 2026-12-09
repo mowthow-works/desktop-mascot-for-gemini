@@ -128,6 +128,9 @@ const tabs = document.querySelectorAll('.tab-btn');
 const tabPanes = document.querySelectorAll('.tab-pane');
 
 const inputAvatarName = document.getElementById('input-avatar-name');
+const inputDefaultSessionUrl = document.getElementById('input-default-session-url');
+const btnFillDefaultSessionUrl = document.getElementById('btn-fill-default-session-url');
+const btnResetDefaultSessionUrl = document.getElementById('btn-reset-default-session-url');
 const inputIdleThreshold = document.getElementById('input-idle-threshold');
 const inputActionInterval = document.getElementById('input-action-interval');
 const inputDefaultDuration = document.getElementById('input-default-duration');
@@ -220,6 +223,40 @@ function updateLiveQuotesCustomUrlVisibility() {
 liveQuotesTargetRadios.forEach(radio => {
   radio.addEventListener('change', updateLiveQuotesCustomUrlVisibility);
 });
+
+if (btnFillDefaultSessionUrl) {
+  btnFillDefaultSessionUrl.addEventListener('click', async () => {
+    try {
+      btnFillDefaultSessionUrl.disabled = true;
+      btnFillDefaultSessionUrl.textContent = '取得中...';
+      const status = await invoke('get_session_status');
+      const rawUrl = (status && typeof status.url === 'string') ? status.url.trim() : '';
+      if (rawUrl && /^https:\/\/gemini\.google\.com\//i.test(rawUrl)) {
+        if (inputDefaultSessionUrl) {
+          inputDefaultSessionUrl.value = rawUrl;
+        }
+        showStatus('現在開いている Gemini URL を入力欄へ反映しました（「設定を保存」で確定）', 'success');
+      } else {
+        showStatus('gemini.google.com のページ URL を取得できませんでした（セッション画面で対象のチャット／Gem を開いて再試行してください）', 'error');
+      }
+    } catch (err) {
+      console.error('Failed to get session status for default url:', err);
+      showStatus('URL の取得に失敗しました: ' + (err?.message || err), 'error');
+    } finally {
+      btnFillDefaultSessionUrl.disabled = false;
+      btnFillDefaultSessionUrl.textContent = '📍 今開いているページを登録';
+    }
+  });
+}
+
+if (btnResetDefaultSessionUrl) {
+  btnResetDefaultSessionUrl.addEventListener('click', () => {
+    if (inputDefaultSessionUrl) {
+      inputDefaultSessionUrl.value = '';
+    }
+    showStatus('既定 URL（https://gemini.google.com/app）へリセットしました（「設定を保存」で確定）', 'success');
+  });
+}
 
 if (btnFillCurrentChatUrl) {
   btnFillCurrentChatUrl.addEventListener('click', async () => {
@@ -522,6 +559,11 @@ async function loadConfigs() {
         }
         if (toggleUpdateNotifyEnabled) {
           toggleUpdateNotifyEnabled.checked = gConfig.update_notify_enabled !== false;
+        }
+        if (inputDefaultSessionUrl) {
+          inputDefaultSessionUrl.value = typeof gConfig.default_session_url === 'string'
+            ? gConfig.default_session_url
+            : '';
         }
       }
     } catch (_) {}
@@ -2603,6 +2645,11 @@ btnSave.addEventListener('click', async () => {
 
     if (toggleUpdateNotifyEnabled) {
       await invoke('set_update_notify_enabled', { enabled: toggleUpdateNotifyEnabled.checked });
+    }
+
+    if (inputDefaultSessionUrl) {
+      const rawDefaultUrl = inputDefaultSessionUrl.value.trim();
+      await invoke('set_default_session_url', { url: rawDefaultUrl });
     }
 
     if (toggleMcpEnabled && inputMcpPort) {

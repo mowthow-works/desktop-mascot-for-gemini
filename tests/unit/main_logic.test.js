@@ -161,23 +161,46 @@ describe('main.js UI Logic & Regression Suite', () => {
     expect(mascotBubble.classList.contains('hidden')).toBe(true);
   });
 
-  it('利用枠のパーセント取得時にバッジとプログレスバーが更新され、未取得(null)が返っても既存の有効表示を消さない (Issue #43)', async () => {
+  it('Issue #1 Phase 2: ネームプレートにモデル名を表示し、枠色が待機(緑)/生成中(アンバー)/セッション切れ(赤)の3状態で切り替わること', async () => {
     const badge = document.getElementById('avatar-limit-badge');
-    expect(badge.textContent).toBe('75%');
+    const avatarContainer = document.getElementById('avatar-container');
+    const btnRefreshLimit = document.getElementById('btn-refresh-limit');
 
-    // 次回の get_usage_limit が一時的に null を返した場合でも '--%' に戻らないことを検証
+    // 1. 待機状態 + モデル名 "Neon"
     invokeMock.mockImplementation(async (cmd) => {
-      if (cmd === 'get_usage_limit') {
-        return { plan_name: '無料プラン', used_percent: null, remaining_percent: null, reset_text: '' };
+      if (cmd === 'get_avatar_state') {
+        return { state: 'idle', session_state: 'ready', model_name: 'Neon', statusText: '待機中' };
       }
       return {};
     });
-
-    const btnRefreshLimit = document.getElementById('btn-refresh-limit');
     btnRefreshLimit.click();
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.textContent).toBe('Neon');
+    expect(avatarContainer.classList.contains('limit-safe')).toBe(true);
 
-    expect(badge.textContent).toBe('75%');
+    // 2. モデル名が一時的に null で返っても既知のモデル名を維持し、生成中はアンバー (limit-warn) になる
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'get_avatar_state') {
+        return { state: 'working', session_state: 'generating', model_name: null, statusText: '回答を生成中...' };
+      }
+      return {};
+    });
+    btnRefreshLimit.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.textContent).toBe('Neon');
+    expect(avatarContainer.classList.contains('limit-warn')).toBe(true);
+
+    // 3. セッション切れ時は赤 (limit-danger) かつ 要ログイン 表示になる
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'get_avatar_state') {
+        return { state: 'idle', session_state: 'logged_out', model_name: null, statusText: '未ログイン' };
+      }
+      return {};
+    });
+    btnRefreshLimit.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(badge.textContent).toBe('要ログイン');
+    expect(avatarContainer.classList.contains('limit-danger')).toBe(true);
   });
 
   it('mascot-quotes コードブロックを含む返答は吹き出しに直接表示せずライブセリフプールへ保存する (Issue #37, #46)', async () => {
@@ -250,28 +273,27 @@ describe('main.js UI Logic & Regression Suite', () => {
     expect(bubbleBody.scrollTop).toBeGreaterThan(200);
   });
 
-  it('スリープ復帰を検知すると安全ガード確認後にセッションをリロードし、準備完了後に利用枠を再取得する (Issue #52)', async () => {
+  it('スリープ復帰を検知すると安全ガード確認後にセッションをリロードし、準備完了後にモデル・状態を再取得する (Issue #52, Issue #1 Phase 2)', async () => {
     const callOrder = [];
     invokeMock.mockImplementation(async (cmd, args) => {
       callOrder.push({ cmd, args });
-      if (cmd === 'get_session_status') return { exists: true, visible: false, url: 'https://muse.ai/thread/room-1' };
+      if (cmd === 'get_session_status') return { exists: true, visible: false, url: 'https://gemini.google.com/app/room-1' };
       if (cmd === 'inspect_session_reload_safety') return { isGenerating: false, hasDraft: false };
       if (cmd === 'reload_session') {
         return {
           executed: true,
           success: true,
           reason: args?.reason,
-          before_url: 'https://muse.ai/thread/room-1',
-          after_url: 'https://muse.ai/thread/room-1',
+          before_url: 'https://gemini.google.com/app/room-1',
+          after_url: 'https://gemini.google.com/app/room-1',
           url_matched: true,
           ready: true,
         };
       }
-      if (cmd === 'get_usage_limit') {
-        return { plan_name: '無料プラン', used_percent: 40, remaining_percent: 60, reset_text: '11月14日リセット' };
-      }
       if (cmd === 'get_chat_messages') return [{ role: 'assistant', text: '初期メッセージ' }];
-      if (cmd === 'get_avatar_state') return { state: 'idle', statusText: 'リンク済み' };
+      if (cmd === 'get_avatar_state') {
+        return { state: 'idle', session_state: 'ready', model_name: 'Pro', statusText: '待機中' };
+      }
       return {};
     });
 
@@ -284,12 +306,11 @@ describe('main.js UI Logic & Regression Suite', () => {
     expect(reloadIdx).toBeGreaterThanOrEqual(0);
     expect(callOrder[reloadIdx].args).toEqual({ reason: 'sleep_resume', force: false });
 
-    // reload_session の後に forceRefresh: true で利用枠が再取得されていること
-    const refetchIdx = callOrder.findIndex(
-      (c, i) => i > reloadIdx && c.cmd === 'get_usage_limit' && c.args?.forceRefresh === true
-    );
+    // reload_session の後に get_avatar_state でモデル・状態が再取得されていること（旧 get_usage_limit は呼ばれない）
+    const refetchIdx = callOrder.findIndex((c, i) => i > reloadIdx && c.cmd === 'get_avatar_state');
     expect(refetchIdx).toBeGreaterThan(reloadIdx);
-    expect(document.getElementById('avatar-limit-badge').textContent).toBe('60%');
+    expect(callOrder.some((c) => c.cmd === 'get_usage_limit')).toBe(false);
+    expect(document.getElementById('avatar-limit-badge').textContent).toBe('Pro');
 
     // スリープ検知ログが記録されていること
     expect(callOrder.some((c) => c.cmd === 'log_session_recovery_event' && c.args?.event === 'sleep_resume_detected')).toBe(true);
@@ -467,71 +488,42 @@ describe('main.js UI Logic & Regression Suite', () => {
     if (wakeResolve) wakeResolve({ sendResult: { success: true }, preWakeAssistant: '' });
   });
 
-  it('連続失敗フォールバック自動リロードは1エピソードにつき1回限りで、取得成功時にリセットされる (Issue #52)', async () => {
+  it('Issue #1 Phase 2: 旧 R5 の get_usage_limit 呼び出しと連続失敗フォールバック自動リロード暴発が完全に撤去されていること', async () => {
     let reloadCount = 0;
-    let limitResponse = { plan_name: '無料プラン', used_percent: null, remaining_percent: null, reset_text: '' };
+    let usageLimitCalls = 0;
 
-    invokeMock.mockImplementation(async (cmd, args) => {
-      if (cmd === 'get_usage_limit') return limitResponse;
-      if (cmd === 'get_session_status') return { exists: true, visible: false, url: 'https://muse.ai/thread/room-1' };
-      if (cmd === 'inspect_session_reload_safety') return { isGenerating: false, hasDraft: false };
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'get_usage_limit') {
+        usageLimitCalls += 1;
+        return {};
+      }
+      if (cmd === 'get_avatar_state') {
+        return { state: 'idle', session_state: 'ready', model_name: null, statusText: '待機中' };
+      }
       if (cmd === 'reload_session') {
         reloadCount += 1;
-        return {
-          executed: true,
-          success: true,
-          reason: args?.reason,
-          before_url: 'https://muse.ai/thread/room-1',
-          after_url: 'https://muse.ai/thread/room-1',
-          url_matched: true,
-          ready: true,
-        };
+        return { executed: true, success: true, ready: true, url_matched: true };
       }
       return {};
     });
 
     const btnRefreshLimit = document.getElementById('btn-refresh-limit');
-
-    // 1回目失敗: まだリロードしない
-    btnRefreshLimit.click();
-    await vi.advanceTimersByTimeAsync(50);
+    for (let i = 0; i < 4; i++) {
+      btnRefreshLimit.click();
+      await vi.advanceTimersByTimeAsync(50);
+    }
+    // 5 分タイマー相当の経過後も get_usage_limit や usage_limit_consecutive_failure リロードが発火しないこと
+    await vi.advanceTimersByTimeAsync(310000);
+    expect(usageLimitCalls).toBe(0);
     expect(reloadCount).toBe(0);
-
-    // 2回目連続失敗: フォールバックリロードが 1 回だけ発動
-    btnRefreshLimit.click();
-    await vi.advanceTimersByTimeAsync(50);
-    expect(reloadCount).toBe(1);
-
-    // 3回目・4回目失敗しても同一エピソードでは再リロードしない
-    btnRefreshLimit.click();
-    await vi.advanceTimersByTimeAsync(50);
-    btnRefreshLimit.click();
-    await vi.advanceTimersByTimeAsync(50);
-    expect(reloadCount).toBe(1);
-
-    // 取得成功でエピソードがリセットされる
-    limitResponse = { plan_name: '無料プラン', used_percent: 30, remaining_percent: 70, reset_text: '11月14日リセット' };
-    btnRefreshLimit.click();
-    await vi.advanceTimersByTimeAsync(50);
-    expect(document.getElementById('avatar-limit-badge').textContent).toBe('70%');
-
-    // 新しいエピソードで再び連続2回失敗すると 1 回だけリロードが発動
-    limitResponse = { plan_name: '無料プラン', used_percent: null, remaining_percent: null, reset_text: '' };
-    btnRefreshLimit.click();
-    await vi.advanceTimersByTimeAsync(50);
-    expect(reloadCount).toBe(1);
-
-    btnRefreshLimit.click();
-    await vi.advanceTimersByTimeAsync(50);
-    expect(reloadCount).toBe(2);
   });
 
-  it('session-reloaded イベント受信時に入力欄準備完了なら利用枠を再取得する (Issue #52)', async () => {
+  it('session-reloaded イベント受信時に入力欄準備完了ならモデル・状態を再取得する (Issue #52, Issue #1 Phase 2)', async () => {
     expect(eventListeners['session-reloaded']).toBeDefined();
     invokeMock.mockClear();
     invokeMock.mockImplementation(async (cmd) => {
-      if (cmd === 'get_usage_limit') {
-        return { plan_name: '無料プラン', used_percent: 15, remaining_percent: 85, reset_text: '11月14日リセット' };
+      if (cmd === 'get_avatar_state') {
+        return { state: 'idle', session_state: 'ready', model_name: 'Thinking', statusText: '待機中' };
       }
       return {};
     });
@@ -547,8 +539,8 @@ describe('main.js UI Logic & Regression Suite', () => {
     });
     await vi.advanceTimersByTimeAsync(50);
 
-    expect(invokeMock).toHaveBeenCalledWith('get_usage_limit', { forceRefresh: true });
-    expect(document.getElementById('avatar-limit-badge').textContent).toBe('85%');
+    expect(invokeMock).toHaveBeenCalledWith('get_avatar_state');
+    expect(document.getElementById('avatar-limit-badge').textContent).toBe('Thinking');
   });
 
   it('通常メッセージとつぶやき（ひとりごと）で吹き出しタイトルと is-quote クラスが切り替わる (Issue #56)', async () => {

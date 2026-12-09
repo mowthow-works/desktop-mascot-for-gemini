@@ -13,7 +13,7 @@
       <div class="brand-group">
         <div class="status-dot warning" id="status-dot" title="接続状態"></div>
         <span class="app-title">Gemini</span>
-        <span class="plan-badge" id="plan-badge">無料プラン</span>
+        <span class="plan-badge" id="plan-badge">Gemini</span>
       </div>
       <div class="header-controls">
         <button class="icon-btn" id="btn-open-browser" title="ブラウザで Gemini を開く (R6)">🌐</button>
@@ -44,9 +44,9 @@
           <div class="unread-badge hidden" id="unread-badge" style="display: none;" title="未読メッセージがあります（クリックで開く）"></div>
           <button class="mascot-quick-input-btn" id="btn-mascot-quick-input" title="質問を入力 (💬)">💬</button>
         </div>
-        <div class="avatar-name" id="avatar-name" title="クリックで利用枠を最新化 / ドラッグで移動">
-          <span class="avatar-name-text" id="avatar-name-text">ラッキー</span>
-          <span class="avatar-limit-badge" id="avatar-limit-badge">--%</span>
+        <div class="avatar-name" id="avatar-name" title="クリックでモデル・状態を最新化 / ドラッグで移動">
+          <span class="avatar-name-text" id="avatar-name-text">Gemini</span>
+          <span class="avatar-limit-badge" id="avatar-limit-badge">---</span>
           <button class="avatar-update-badge hidden" id="avatar-update-badge" type="button" title="新しいバージョンがあります（クリックで配布ページを開く）">↑</button>
         </div>
         <!-- マスコットモード専用: アバターステータスピル (Issue #35: 動作中のみ表示) -->
@@ -96,18 +96,18 @@
         <div class="mascot-bubble-body"><span class="mascot-bubble-text" id="mascot-bubble-text"></span><span class="mascot-bubble-cursor" id="mascot-bubble-cursor">▍</span><div class="mascot-bubble-options hidden" id="mascot-bubble-options"></div></div>
       </div>
 
-      <!-- 右側: 利用枠メーター -->
+      <!-- 右側: モデル・セッション状態表示 (Issue #1 Phase 2: R5利用枠ゲージ置換) -->
       <div class="limit-box">
         <div class="limit-header">
-          <span class="limit-title">利用枠 (Weekly)</span>
-          <span class="limit-percent" id="limit-percent-text">--%</span>
+          <span class="limit-title">モデル / 状態</span>
+          <span class="limit-percent" id="limit-percent-text">待機中</span>
         </div>
         <div class="progress-bar-container">
-          <div class="progress-bar" id="limit-progress-bar" style="width: 0%;"></div>
+          <div class="progress-bar" id="limit-progress-bar" style="width: 100%;"></div>
         </div>
         <div class="limit-footer">
-          <span class="limit-reset-text" id="limit-reset-text">読み込み中...</span>
-          <button class="btn-micro" id="btn-refresh-limit" title="利用枠を再取得">更新</button>
+          <span class="limit-reset-text" id="limit-reset-text">モデル情報を取得中...</span>
+          <button class="btn-micro" id="btn-refresh-limit" title="モデル・状態を再取得">更新</button>
         </div>
       </div>
     </section>
