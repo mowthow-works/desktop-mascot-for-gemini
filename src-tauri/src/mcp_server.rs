@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -73,6 +73,8 @@ pub struct BridgeMessagesMeta {
     pub latest_assistant: Option<BridgeMessageItem>,
     #[serde(default)]
     pub messages: Vec<BridgeMessageItem>,
+    #[serde(default)]
+    pub pathname: Option<String>,
 }
 
 #[derive(Default)]
@@ -928,7 +930,7 @@ pub fn handle_tools_list(id: Value) -> Value {
 pub fn is_busy_avatar_state(state: &str) -> bool {
     matches!(
         state.trim().to_ascii_lowercase().as_str(),
-        "thinking" | "working" | "tool" | "making_something" | "generating" | "busy"
+        "waking" | "thinking" | "working" | "tool" | "making_something" | "generating" | "busy"
     )
 }
 
@@ -1141,6 +1143,7 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
             last_assistant_index: -1,
             latest_assistant: None,
             messages: vec![],
+            pathname: None,
         }),
         Err(e) => {
             return jsonrpc_tool_text(
@@ -1151,9 +1154,9 @@ async fn handle_send_message_tool(app: &AppHandle, id: Value, args: &Value) -> V
         }
     };
 
-    // 4. メッセージ送信
+    // 4. メッセージ送信（長文注入＋反映検証のため 12 秒タイムアウト）
     if let Err(e) =
-        run_bridge_action(&session, "send_message", &json!({ "text": text }), 8000).await
+        run_bridge_action(&session, "send_message", &json!({ "text": text }), 12000).await
     {
         return jsonrpc_tool_text(id, format!("Gemini へのメッセージ送信に失敗しました: {}", e), true);
     }
@@ -1339,6 +1342,10 @@ async fn handle_get_reply_tool(app: &AppHandle, id: Value, args: &Value) -> Valu
                         {
                             job.status = JobStatus::Completed;
                             job.reply_text = Some(reply_text.clone());
+                            // Issue #1 Phase 2: milestone_level_up 演出は MCP ジョブ完了時に限定して通知する
+                            if let Some(main_win) = app.get_webview_window("main") {
+                                let _ = main_win.emit("mcp-job-completed", &target_job_id);
+                            }
                             return jsonrpc_tool_text(id, reply_text, false);
                         }
                     }
@@ -1522,6 +1529,7 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            pathname: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_before_reply, "idle"),
@@ -1541,6 +1549,7 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            pathname: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_streaming, "thinking"),
@@ -1575,6 +1584,7 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            pathname: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta1, "idle"),
@@ -1641,6 +1651,7 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            pathname: None,
         };
         // 送信直後の状態観測で seen_user_at_tail = true になる
         assert_eq!(
@@ -1663,6 +1674,7 @@ mod tests {
                 options: vec![],
             }),
             messages: vec![],
+            pathname: None,
         };
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_after_reply, "idle"),
@@ -1671,6 +1683,52 @@ mod tests {
         assert_eq!(
             evaluate_reply_completion(&mut job, &meta_after_reply, "idle"),
             CompletionEval::Completed("うん".to_string())
+        );
+    }
+
+    #[test]
+    fn test_phase2_busy_states_and_pathname_deserialization() {
+        assert!(is_busy_avatar_state("waking"));
+        assert!(is_busy_avatar_state("working"));
+        assert!(is_busy_avatar_state("making_something"));
+        assert!(!is_busy_avatar_state("idle"));
+        assert!(!is_busy_avatar_state("milestone_level_up"));
+
+        let parsed: BridgeMessagesMeta = serde_json::from_value(json!({
+            "total_count": 2,
+            "assistant_count": 1,
+            "user_count": 1,
+            "last_user_index": 0,
+            "last_assistant_index": 1,
+            "latest_assistant": { "role": "assistant", "text": "応答完了" },
+            "messages": [],
+            "pathname": "/app/01c13dcbd3e0e4c8"
+        }))
+        .unwrap();
+        assert_eq!(parsed.pathname.as_deref(), Some("/app/01c13dcbd3e0e4c8"));
+
+        let mut job = make_job(0, 0, 0);
+        // waking / working / making_something 中は完了にしない
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &parsed, "waking"),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &parsed, "working"),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &parsed, "making_something"),
+            CompletionEval::Waiting
+        );
+        // idle になってから 2 回安定で完了
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &parsed, "idle"),
+            CompletionEval::Waiting
+        );
+        assert_eq!(
+            evaluate_reply_completion(&mut job, &parsed, "idle"),
+            CompletionEval::Completed("応答完了".to_string())
         );
     }
 
