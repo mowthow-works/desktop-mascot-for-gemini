@@ -169,7 +169,6 @@ async fn acquire_bridge_lock() -> BridgeLockGuard {
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 const SESSION_URL: &str = "https://gemini.google.com/app";
-const BROWSER_URL: &str = "https://gemini.google.com/app";
 const RELEASES_ATOM_URL: &str = "https://github.com/mowthow-works/desktop-mascot-for-gemini/releases.atom";
 const RELEASE_DISTRIBUTION_URL: &str = "https://github.com/mowthow-works/desktop-mascot-for-gemini/releases";
 const UPDATE_CHECK_INTERVAL_SEC: i64 = 6 * 3600;
@@ -280,6 +279,9 @@ pub struct GadgetConfig {
     pub mcp_port: u16,
     #[serde(default)]
     pub mcp_auth_token: Option<String>,
+    /// Issue #1 Phase 2: デフォルト起動先 URL（通常 `/app` または専用 Gem `/gem/<gem_id>`）
+    #[serde(default)]
+    pub default_session_url: Option<String>,
 }
 
 impl Default for GadgetConfig {
@@ -308,8 +310,38 @@ impl Default for GadgetConfig {
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
             mcp_auth_token: None,
+            default_session_url: None,
         }
     }
+}
+
+/// Issue #1 Phase 2: デフォルト起動先 URL（通常チャット / 専用 Gem）の検証と正規化。
+/// 空文字列は既定 (`https://gemini.google.com/app`) へのリセットとして `Ok(None)` を返す。
+/// 非空の場合は `https://gemini.google.com/...` のみを許可する。
+pub fn validate_and_normalize_default_session_url(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|_| "有効な URL 形式（https://gemini.google.com/...）で入力してください。".to_string())?;
+    if !parsed.scheme().eq_ignore_ascii_case("https") {
+        return Err("起動先 URL は https:// で始まる必要があります。".to_string());
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if host != "gemini.google.com" {
+        return Err("起動先 URL には gemini.google.com のページ（/app または /gem/...）のみ指定できます。".to_string());
+    }
+    Ok(Some(parsed.as_str().to_string()))
+}
+
+pub fn resolve_session_start_url(config: &GadgetConfig) -> String {
+    if let Some(raw) = config.default_session_url.as_deref() {
+        if let Ok(Some(valid)) = validate_and_normalize_default_session_url(raw) {
+            return valid;
+        }
+    }
+    SESSION_URL.to_string()
 }
 
 static CONFIG_STORE: OnceLock<Mutex<Option<GadgetConfig>>> = OnceLock::new();
@@ -848,11 +880,12 @@ pub(crate) fn ensure_session_window(app: &AppHandle) -> Result<WebviewWindow, St
         return Ok(win);
     }
 
-    let url = SESSION_URL
+    let config = load_config_internal(app);
+    let start_url_str = resolve_session_start_url(&config);
+    let url = start_url_str
         .parse::<tauri::Url>()
         .map_err(|e| format!("URL parse error: {}", e))?;
 
-    let config = load_config_internal(app);
     let (init_w, init_h) = config.session_size.unwrap_or((1024.0, 768.0));
 
     let app_for_nav = app.clone();
@@ -2702,8 +2735,19 @@ async fn restore_from_mascot(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 async fn open_in_browser(app: AppHandle) -> Result<(), String> {
-    let _ = app.opener().open_url(BROWSER_URL, None::<&str>);
+    let config = load_config_internal(&app);
+    let target_url = resolve_session_start_url(&config);
+    let _ = app.opener().open_url(target_url, None::<&str>);
     Ok(())
+}
+
+#[tauri::command]
+fn set_default_session_url(app: AppHandle, url: String) -> Result<String, String> {
+    let normalized = validate_and_normalize_default_session_url(&url)?;
+    let updated = update_config_internal(&app, |cfg| {
+        cfg.default_session_url = normalized.clone();
+    });
+    Ok(resolve_session_start_url(&updated))
 }
 
 async fn restore_mascot_window(app: &AppHandle, focus: bool) {
@@ -5064,6 +5108,7 @@ pub fn run() {
             toggle_minimize_restore,
             save_current_window_position,
             open_in_browser,
+            set_default_session_url,
             open_or_show_session,
             hide_session,
             reload_session,
@@ -6177,5 +6222,40 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn test_validate_and_resolve_default_session_url() {
+        // 空文字は既定 (/app) へリセット
+        assert_eq!(validate_and_normalize_default_session_url("").unwrap(), None);
+        assert_eq!(validate_and_normalize_default_session_url("   ").unwrap(), None);
+
+        // 通常の /app および専用 Gem URL（/u/<n> 含む）は許可
+        assert_eq!(
+            validate_and_normalize_default_session_url("https://gemini.google.com/gem/review-gem-123").unwrap(),
+            Some("https://gemini.google.com/gem/review-gem-123".to_string())
+        );
+        assert_eq!(
+            validate_and_normalize_default_session_url("https://gemini.google.com/u/1/gem/abc").unwrap(),
+            Some("https://gemini.google.com/u/1/gem/abc".to_string())
+        );
+
+        // 非 https・認証ホスト・外部ドメインは拒否
+        assert!(validate_and_normalize_default_session_url("http://gemini.google.com/app").is_err());
+        assert!(validate_and_normalize_default_session_url("https://accounts.google.com/signin").is_err());
+        assert!(validate_and_normalize_default_session_url("https://example.com/gem/123").is_err());
+        assert!(validate_and_normalize_default_session_url("not-a-url").is_err());
+
+        // resolve_session_start_url のフォールバック検証
+        let mut cfg = GadgetConfig::default();
+        assert_eq!(resolve_session_start_url(&cfg), SESSION_URL);
+        cfg.default_session_url = Some("https://gemini.google.com/gem/review-gem-123".to_string());
+        assert_eq!(
+            resolve_session_start_url(&cfg),
+            "https://gemini.google.com/gem/review-gem-123"
+        );
+        // 不正値が config に残っていても安全に既定へフォールバック
+        cfg.default_session_url = Some("https://evil.example.com/phish".to_string());
+        assert_eq!(resolve_session_start_url(&cfg), SESSION_URL);
     }
 }

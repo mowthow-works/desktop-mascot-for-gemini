@@ -44,6 +44,26 @@
           </div>
         </div>
 
+        <!-- デフォルト起動先 URL（通常チャット / 専用 Gem）設定 (Issue #1 Phase 2) -->
+        <div class="card">
+          <div class="card-header">
+            <h3>🌐 デフォルト起動先 URL（通常チャット / 専用 Gem）</h3>
+          </div>
+          <p class="card-desc">セッション画面を起動する際の初期 URL を指定できます。空欄の場合は通常の Gemini チャット（<code>https://gemini.google.com/app</code>）が開きます。レビュー専用 Gem などの URL（<code>https://gemini.google.com/gem/...</code>）を設定すると、起動時から専用 Gem で作業できます。</p>
+          <div class="form-group">
+            <label for="input-default-session-url">
+              デフォルト起動先 URL
+              <span class="unit">https://gemini.google.com/...</span>
+            </label>
+            <div class="mcp-token-row">
+              <input type="text" id="input-default-session-url" placeholder="https://gemini.google.com/app（空欄で既定）">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-fill-default-session-url" title="セッション画面で現在開いている Gemini ページの URL を自動入力します">📍 今開いているページを登録</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-reset-default-session-url">既定に戻す</button>
+            </div>
+            <p class="form-hint">※ <code>https://gemini.google.com/</code> 配下の URL（<code>/app</code> や <code>/gem/...</code>）のみ設定できます。保存後、次回起動時（またはブラウザで開く時）から反映されます。</p>
+          </div>
+        </div>
+
         <!-- マスコット表示サイズ (Issue #25) -->
         <div class="card">
           <div class="card-header">

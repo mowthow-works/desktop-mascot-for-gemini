@@ -2245,9 +2245,6 @@ function commitPendingAssistantMessage() {
     const count = extractAndStoreLiveQuotes(textToPlay);
     isWakingForLiveQuotes = false;
     restoreSessionUrlAfterWake();
-    setTimeout(() => {
-      loadUsageLimit(true);
-    }, 4000);
     return;
   }
   pendingAssistantText = null;
@@ -2255,12 +2252,6 @@ function commitPendingAssistantMessage() {
   recordInteraction();
   // Issue #36: 回答完了時の歓喜ポーズを廃止し、直接通常の待機状態(idle)へ戻す
   setAvatarState('idle', { force: true });
-  // 会話返答完了に伴い、セッション非表示時のみ最新の利用枠を自動再取得 (Issue #33, #49)
-  setTimeout(() => {
-    if (!isSessionVisible) {
-      loadUsageLimit(true);
-    }
-  }, 2000);
   // ただしセッション画面表示中やクイック入力バー展開中は入力阻害を防ぐため吹き出し再生を抑止 (Issue #29)
   const isInputActive = Boolean(mascotInputBar && !mascotInputBar.classList.contains('hidden'));
   if (document.body.classList.contains('mode-mascot') && !isSessionVisible && !isInputActive) {
@@ -3323,6 +3314,14 @@ async function syncAvatarStateWithMuse() {
       }
 
       latestMuseSyncedState = state;
+      // Issue #1 Phase 2: モデル名と外周枠色（待機=緑 / 生成中=アンバー / セッション切れ=赤）を同期
+      const derivedSessionState =
+        res.session_state ||
+        ((state === 'working' || state === 'making_something' || state === 'waking') ? 'generating' : 'ready');
+      applyGeminiStatusDisplay({
+        modelName: res.model_name || null,
+        sessionState: derivedSessionState
+      });
       if (isWakingForLiveQuotes && state !== 'idle') {
         return;
       }
@@ -3609,15 +3608,104 @@ function adjustTextareaHeight() {
 }
 
 // ==========================================
-// 4. 利用枠（ウィンドウリミット）＆ セッション自動リカバリ (R5, Issue #52)
+// 4. Gemini モデル名・3状態外周枠表示 ＆ セッション自動リカバリ (Issue #1 Phase 2, Issue #52)
 // ==========================================
 const SLEEP_RESUME_THRESHOLD_MS = 3 * 60 * 1000;
-const USAGE_LIMIT_FAILURE_THRESHOLD = 2;
 
 let lastHeartbeatAt = Date.now();
-let consecutiveUsageLimitFailures = 0;
-let hasAttemptedFallbackReloadInEpisode = false;
 let isReloadingSession = false;
+let lastKnownModelName = null;
+
+/**
+ * 利用枠ゲージ（R5）の置換表示:
+ * - ネームプレート (#avatar-limit-badge) およびヘッダー (#plan-badge) へモデル名表示
+ * - アバター外周枠色 (#avatar-container) を 3 状態へ切替:
+ *   待機 (ready) = 緑 (limit-safe)
+ *   生成中 (generating) = アンバー (limit-warn)
+ *   セッション切れ (logged_out) = 赤 (limit-danger)
+ */
+function applyGeminiStatusDisplay({ modelName = null, sessionState = 'ready' } = {}) {
+  const cleanModel = (typeof modelName === 'string' && modelName.trim()) ? modelName.trim() : null;
+  if (cleanModel) {
+    lastKnownModelName = cleanModel;
+  }
+  const effectiveModel = cleanModel || lastKnownModelName;
+  const displayModel = effectiveModel || '---';
+
+  const normalizedState =
+    sessionState === 'logged_out' ? 'logged_out'
+      : (sessionState === 'generating' ? 'generating' : 'ready');
+
+  const levelClass =
+    normalizedState === 'logged_out' ? 'limit-danger'
+      : (normalizedState === 'generating' ? 'limit-warn' : 'limit-safe');
+  const statusLabel =
+    normalizedState === 'logged_out' ? 'セッション切れ'
+      : (normalizedState === 'generating' ? '生成中...' : '待機中');
+  const barWidth =
+    normalizedState === 'logged_out' ? '0%'
+      : (normalizedState === 'generating' ? '60%' : '100%');
+  const statusColor =
+    normalizedState === 'logged_out' ? 'var(--color-danger)'
+      : (normalizedState === 'generating' ? 'var(--color-warn)' : 'var(--color-safe)');
+
+  if (planBadge) {
+    planBadge.textContent = effectiveModel || 'Gemini';
+  }
+
+  if (limitPercentText) {
+    limitPercentText.textContent = statusLabel;
+    limitPercentText.style.color = statusColor;
+  }
+
+  if (limitProgressBar) {
+    limitProgressBar.style.width = barWidth;
+    limitProgressBar.className = 'progress-bar';
+    if (normalizedState === 'generating') {
+      limitProgressBar.classList.add('warn');
+    } else if (normalizedState === 'logged_out') {
+      limitProgressBar.classList.add('danger');
+    }
+  }
+
+  if (limitResetText) {
+    limitResetText.textContent =
+      normalizedState === 'logged_out'
+        ? 'セッション画面でログインしてください'
+        : (effectiveModel ? `モデル: ${effectiveModel}` : 'モデル情報を取得中...');
+  }
+
+  if (avatarContainer) {
+    avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger');
+    avatarContainer.classList.add(levelClass);
+  }
+
+  if (avatarLimitBadgeEl) {
+    avatarLimitBadgeEl.textContent = normalizedState === 'logged_out' ? '要ログイン' : displayModel;
+    avatarLimitBadgeEl.className = `avatar-limit-badge ${levelClass}`;
+    avatarLimitBadgeEl.title = `モデル: ${displayModel} / 状態: ${statusLabel}`;
+  }
+}
+
+async function refreshGeminiStatus(options = {}) {
+  if (isReloadingSession && !options.allowDuringReload) return;
+  try {
+    const res = await invoke('get_avatar_state');
+    if (res && typeof res === 'object') {
+      const state = res.state || 'idle';
+      const sessionState =
+        res.session_state ||
+        ((state === 'working' || state === 'making_something' || state === 'waking') ? 'generating' : 'ready');
+      applyGeminiStatusDisplay({
+        modelName: res.model_name || null,
+        sessionState
+      });
+    }
+  } catch (err) {
+    console.warn('refreshGeminiStatus error:', err);
+  }
+  checkForAppUpdate(false);
+}
 
 async function checkAutoReloadGuards() {
   if (isReloadingSession) {
@@ -3674,15 +3762,6 @@ async function recoverSessionAndRefetchLimit(triggerReason, options = {}) {
     return { executed: false, skippedReason: 'already_reloading' };
   }
 
-  if (!isForce && triggerReason === 'usage_limit_consecutive_failure' && hasAttemptedFallbackReloadInEpisode) {
-    console.info('[SessionRecovery] skipped (episode_limit_reached)', { triggerReason });
-    invoke('log_session_recovery_event', {
-      event: 'reload_skipped',
-      detail: `reason=${triggerReason}, guard=episode_limit_reached`
-    }).catch(() => {});
-    return { executed: false, skippedReason: 'episode_limit_reached' };
-  }
-
   if (!isForce) {
     const guard = await checkAutoReloadGuards();
     if (!guard.allowed) {
@@ -3693,10 +3772,6 @@ async function recoverSessionAndRefetchLimit(triggerReason, options = {}) {
       }).catch(() => {});
       return { executed: false, skippedReason: guard.reason };
     }
-  }
-
-  if (!isForce && triggerReason === 'usage_limit_consecutive_failure') {
-    hasAttemptedFallbackReloadInEpisode = true;
   }
 
   isReloadingSession = true;
@@ -3717,12 +3792,12 @@ async function recoverSessionAndRefetchLimit(triggerReason, options = {}) {
     }
 
     if (res.ready) {
-      console.info('[SessionRecovery] reload ready; refetching usage limit', {
+      console.info('[SessionRecovery] reload ready; refreshing gemini status', {
         triggerReason,
         urlMatched: res.url_matched,
         afterUrl: res.after_url
       });
-      await loadUsageLimit(true, { skipFallbackReload: true, allowDuringReload: true });
+      await refreshGeminiStatus({ allowDuringReload: true });
     } else {
       console.warn('[SessionRecovery] reload finished without chat ready', { triggerReason, res });
     }
@@ -3739,105 +3814,6 @@ async function recoverSessionAndRefetchLimit(triggerReason, options = {}) {
   }
 }
 
-async function loadUsageLimit(forceRefresh = false, options = {}) {
-  if (isReloadingSession && !options.allowDuringReload) return;
-
-  let fetchedValid = false;
-  try {
-    const limit = await invoke('get_usage_limit', { forceRefresh });
-    if (limit) {
-      planBadge.textContent = limit.plan_name || '無料プラン';
-
-      if (limit.remaining_percent !== null && limit.remaining_percent !== undefined) {
-        fetchedValid = true;
-        const pct = limit.remaining_percent;
-        limitPercentText.textContent = `残 ${pct}%`;
-        limitProgressBar.style.width = `${pct}%`;
-
-        limitProgressBar.className = 'progress-bar';
-        let limitLevel = 'safe';
-        if (pct >= 80) {
-          limitLevel = 'safe';
-          limitPercentText.style.color = 'var(--color-safe)';
-        } else if (pct >= 30) {
-          limitLevel = 'warn';
-          limitProgressBar.classList.add('warn');
-          limitPercentText.style.color = 'var(--color-warn)';
-        } else {
-          limitLevel = 'danger';
-          limitProgressBar.classList.add('danger');
-          limitPercentText.style.color = 'var(--color-danger)';
-        }
-
-        // マスコットのアバター外枠色とグロー効果を連動 (Issue #19)
-        if (avatarContainer) {
-          avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger');
-          avatarContainer.classList.add(`limit-${limitLevel}`);
-        }
-
-        // ネームプレート内の % バッジを更新 (Issue #19)
-        if (avatarLimitBadgeEl) {
-          avatarLimitBadgeEl.textContent = `${pct}%`;
-          avatarLimitBadgeEl.className = `avatar-limit-badge limit-${limitLevel}`;
-          avatarLimitBadgeEl.title = `利用可能枠: 残り ${pct}% (${limit.reset_text || ''})`;
-        }
-      } else {
-        if (limit.used_percent !== null && limit.used_percent !== undefined) {
-          fetchedValid = true;
-        }
-        // すでに有効なパーセントが表示されている場合は '--%' で消さず維持
-        const curBadge = avatarLimitBadgeEl ? avatarLimitBadgeEl.textContent.trim() : '';
-        if (!curBadge || curBadge === '--%') {
-          limitPercentText.textContent = '--%';
-          limitProgressBar.style.width = '0%';
-          if (avatarContainer) {
-            avatarContainer.classList.remove('limit-safe', 'limit-warn', 'limit-danger');
-          }
-          if (avatarLimitBadgeEl) {
-            avatarLimitBadgeEl.textContent = '--%';
-            avatarLimitBadgeEl.className = 'avatar-limit-badge';
-          }
-        }
-      }
-
-      limitResetText.textContent = limit.reset_text || '利用枠情報未取得';
-    }
-  } catch (err) {
-    console.warn('loadUsageLimit error:', err);
-  }
-
-  if (fetchedValid) {
-    if (consecutiveUsageLimitFailures > 0 || options.allowDuringReload) {
-      invoke('log_session_recovery_event', {
-        event: 'usage_limit_refetch_ok',
-        detail: `after_failures=${consecutiveUsageLimitFailures}`
-      }).catch(() => {});
-    }
-    consecutiveUsageLimitFailures = 0;
-    hasAttemptedFallbackReloadInEpisode = false;
-  } else if (forceRefresh && !isSessionVisible) {
-    consecutiveUsageLimitFailures += 1;
-    console.warn('[SessionRecovery] forced usage limit fetch failed', {
-      consecutiveUsageLimitFailures,
-      hasAttemptedFallbackReloadInEpisode
-    });
-    invoke('log_session_recovery_event', {
-      event: 'usage_limit_fetch_failed',
-      detail: `consecutive=${consecutiveUsageLimitFailures}, fallback_used=${hasAttemptedFallbackReloadInEpisode}`
-    }).catch(() => {});
-
-    if (
-      !options.skipFallbackReload &&
-      !hasAttemptedFallbackReloadInEpisode &&
-      consecutiveUsageLimitFailures >= USAGE_LIMIT_FAILURE_THRESHOLD
-    ) {
-      await recoverSessionAndRefetchLimit('usage_limit_consecutive_failure');
-    }
-  }
-
-  checkForAppUpdate(false);
-}
-
 // ==========================================
 // 5. ウィンドウ・セッション・サイズ制御 (R4, R6, R7)
 // ==========================================
@@ -3846,7 +3822,7 @@ async function toggleSessionWindow() {
     if (isSessionVisible) {
       await invoke('hide_session');
       isSessionVisible = false;
-      setTimeout(() => loadUsageLimit(true), 300);
+      setTimeout(() => refreshGeminiStatus(), 300);
     } else {
       if (liveQuotesPrevChatUrl) {
         isWakingForLiveQuotes = false;
@@ -3855,7 +3831,7 @@ async function toggleSessionWindow() {
       hideMascotBubble();
       await invoke('open_or_show_session');
       isSessionVisible = true;
-    setTimeout(() => loadUsageLimit(false), 800);
+      setTimeout(() => refreshGeminiStatus(), 800);
     }
     updateSessionStatus();
   } catch (err) {
@@ -4006,7 +3982,7 @@ window.addEventListener('DOMContentLoaded', async () => {
         void avatarNameEl.offsetWidth; // リフロー
         avatarNameEl.classList.add('refreshing');
         setTimeout(() => avatarNameEl.classList.remove('refreshing'), 600);
-        loadUsageLimit(true);
+        refreshGeminiStatus();
       }
     });
   }
@@ -4175,7 +4151,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     await runHealthCheck();
     await loadChatMessages();
     await loadAvatar(false);
-    await loadUsageLimit(true);
+    await refreshGeminiStatus();
   });
 
   // アバタークリック制御（シングルクリック: つついて喜ぶリアクション / ダブルクリック: 画面復元）
@@ -4534,8 +4510,8 @@ window.addEventListener('DOMContentLoaded', async () => {
         hideMascotBubble();
         clearUnreadBadge();
       } else {
-        // セッション画面からマスコット画面に戻った瞬間、最新の利用枠を自動取得 (Issue #33)
-        loadUsageLimit(true);
+        // セッション画面からマスコット画面に戻った瞬間、最新のモデル・状態を再取得
+        refreshGeminiStatus();
         flushPendingUpdateBubble(300);
       }
     });
@@ -4553,7 +4529,7 @@ window.addEventListener('DOMContentLoaded', async () => {
       const payload = event?.payload || {};
       console.info('[SessionRecovery] session-reloaded event', payload);
       if (!isReloadingSession && payload.executed && payload.ready) {
-        loadUsageLimit(true, { skipFallbackReload: true });
+        refreshGeminiStatus();
       }
     });
     // MCP ジョブ完了イベント受信時のみ milestone_level_up 演出を発火 (Issue #1 Phase 2)
@@ -4579,8 +4555,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   // 初期起動時は確実に未読バッジを非表示 (Issue #20)
   clearUnreadBadge();
 
-  // 利用枠再取得
-  btnRefreshLimit.addEventListener('click', () => loadUsageLimit(true));
+  // モデル・状態再取得
+  btnRefreshLimit.addEventListener('click', () => refreshGeminiStatus());
 
   // 表示件数変更
   msgLimitSelect.addEventListener('change', () => {
@@ -4625,51 +4601,32 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
 
   // 初期データ取得（直列実行＋セッションWebViewのロード待ちリトライ）
-  const syncAllSequential = async (forceLimit = false) => {
+  const syncAllSequential = async () => {
     await updateSessionStatus();
     await loadAvatar(false);
-    await loadUsageLimit(forceLimit);
+    await refreshGeminiStatus();
     await loadChatMessages();
     await runHealthCheck();
   };
 
-  // キャッシュ済みのアバターと利用枠を即時表示
+  // キャッシュ済みのアバターと初期状態を即時表示
   loadLiveQuotesPool();
   loadAvatar(false);
   loadLipsyncPack();
-  loadUsageLimit(false);
+  refreshGeminiStatus();
 
-  // ネームプレートクリックで利用枠を手動再取得＆最新化
+  // ネームプレートクリックでモデル・状態を手動再取得＆最新化
   if (avatarNameEl) {
     avatarNameEl.addEventListener('click', (e) => {
       if (e.target && e.target.closest && e.target.closest('#avatar-update-badge')) return;
       e.stopPropagation();
-      loadUsageLimit(true);
+      refreshGeminiStatus();
     });
   }
 
-  // セッションWebViewのロード完了に合わせて段階的にチャット、ヘルスチェック、利用枠を同期
-  setTimeout(() => syncAllSequential(false), 1800);
-  setTimeout(async () => {
-    await syncAllSequential(false);
-    if (!isSessionVisible) {
-      loadUsageLimit(true);
-    }
-  }, 4500);
-  setTimeout(async () => {
-    await syncAllSequential(false);
-    const curBadge = avatarLimitBadgeEl ? avatarLimitBadgeEl.textContent.trim() : '';
-    if (!isSessionVisible && (!curBadge || curBadge === '--%')) {
-      loadUsageLimit(true);
-    }
-  }, 9000);
-  setTimeout(async () => {
-    await syncAllSequential(false);
-    const curBadge = avatarLimitBadgeEl ? avatarLimitBadgeEl.textContent.trim() : '';
-    if (!isSessionVisible && (!curBadge || curBadge === '--%')) {
-      loadUsageLimit(true);
-    }
-  }, 16000);
+  // セッションWebViewのロード完了に合わせて段階的にチャット、ヘルスチェック、モデル・状態を同期
+  setTimeout(() => syncAllSequential(), 1800);
+  setTimeout(() => syncAllSequential(), 4500);
 
   // 3秒ごとのリアルタイム動作状態・チャット同期 ＆ 設定ホットリロード・放置監視・スリープ復帰検知
   setInterval(async () => {
@@ -4693,7 +4650,6 @@ window.addEventListener('DOMContentLoaded', async () => {
       await syncAvatarStateWithMuse();
       checkIdleAction();
       maybeTriggerLiveQuotesWake();
-      loadUsageLimit(false);
       ensureActiveAvatarSlot(); // 定期自己修復チェック (Issue #31)
     }
   }, 3000);
@@ -4704,18 +4660,6 @@ window.addEventListener('DOMContentLoaded', async () => {
     await runHealthCheck();
     await loadChatMessages();
   }, 12000);
-
-  // §16 5 分ごとの利用枠定期自動取得（ガードレール①: セッション画面が非表示のときのみ実行, Issue #49）
-  setInterval(async () => {
-    await updateSessionStatus();
-    invoke('log_session_recovery_event', {
-      event: 'usage_limit_timer_5m',
-      detail: `isSessionVisible=${isSessionVisible}`
-    }).catch(() => {});
-    if (!isSessionVisible) {
-      await loadUsageLimit(true);
-    }
-  }, 300000);
 
   // おまかせショートカット初期化 (Issue #68)
   renderMascotShortcuts();

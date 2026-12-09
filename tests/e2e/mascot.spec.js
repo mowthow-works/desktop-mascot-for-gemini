@@ -1142,4 +1142,87 @@ test.describe('Desktop Mascot for Muse - Real Browser UI & Layout Regression Sui
     await page.goto('/settings.html');
     await expect(page.locator('#select-stt-recording-mode')).toHaveValue('toggle');
   });
+
+  test('Issue #1 Phase 2b: 設定画面で専用 Gem URL を登録・保存・既定リセットでき、マスコット画面でモデル名と3状態枠色が反映されること', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__TAURI_INVOKED__ = [];
+      window.__MOCK_GEMINI_STATE__ = { state: 'idle', session_state: 'ready', model_name: 'Neon', statusText: '待機中' };
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            window.__TAURI_INVOKED__.push({ cmd, args });
+            if (cmd === 'get_gadget_config') {
+              return {
+                size_mode: 'mascot',
+                mascot_scale: 'standard',
+                mascot_bubble_on_left: true,
+                message_limit: 5,
+                avatar_name: 'Gemini',
+                update_notify_enabled: false,
+                default_session_url: 'https://gemini.google.com/gem/existing-gem'
+              };
+            }
+            if (cmd === 'get_session_status') {
+              return { exists: true, visible: false, url: 'https://gemini.google.com/gem/review-gem-01' };
+            }
+            if (cmd === 'get_avatar_state') {
+              return window.__MOCK_GEMINI_STATE__;
+            }
+            if (cmd === 'get_chat_messages_meta') {
+              return { pathname: '/gem/review-gem-01', messages: [{ role: 'assistant', text: '準備完了' }] };
+            }
+            if (cmd === 'get_plugin_configs') {
+              return { setting: { sound_enabled: false }, quotes: {} };
+            }
+            if (cmd === 'get_mcp_status') {
+              return { enabled: false, running: false, port: 18766, endpoint_url: 'http://127.0.0.1:18766/mcp', auth_token: 'tok' };
+            }
+            if (cmd === 'set_default_session_url') {
+              return args?.url || 'https://gemini.google.com/app';
+            }
+            return {};
+          }
+        },
+        event: { listen: async () => () => {} }
+      };
+    });
+
+    // 1. 設定画面で既存 Gem URL 読み込み → 「今開いているページを登録」→ 保存
+    await page.goto('/settings.html');
+    const urlInput = page.locator('#input-default-session-url');
+    await expect(urlInput).toHaveValue('https://gemini.google.com/gem/existing-gem');
+
+    await page.locator('#btn-fill-default-session-url').click();
+    await expect(urlInput).toHaveValue('https://gemini.google.com/gem/review-gem-01');
+
+    await page.locator('#btn-save').click();
+    const saveGemCall = await page.evaluate(() =>
+      window.__TAURI_INVOKED__.find((c) => c.cmd === 'set_default_session_url')
+    );
+    expect(saveGemCall?.args?.url).toBe('https://gemini.google.com/gem/review-gem-01');
+
+    // 既定に戻すボタンで空欄になること
+    await page.locator('#btn-reset-default-session-url').click();
+    await expect(urlInput).toHaveValue('');
+
+    // 2. マスコット画面でモデル名表示＋3状態枠色切替を確認
+    await page.goto('/index.html');
+    const badge = page.locator('#avatar-limit-badge');
+    const avatarBox = page.locator('#avatar-container');
+    await expect(badge).toHaveText('Neon');
+    await expect(avatarBox).toHaveClass(/limit-safe/);
+
+    await page.evaluate(() => {
+      window.__MOCK_GEMINI_STATE__ = { state: 'working', session_state: 'generating', model_name: 'Neon', statusText: '回答を生成中...' };
+    });
+    await page.locator('#avatar-name').click();
+    await expect(avatarBox).toHaveClass(/limit-warn/);
+
+    await page.evaluate(() => {
+      window.__MOCK_GEMINI_STATE__ = { state: 'idle', session_state: 'logged_out', model_name: null, statusText: '未ログイン' };
+    });
+    await page.locator('#avatar-name').click();
+    await expect(badge).toHaveText('要ログイン');
+    await expect(avatarBox).toHaveClass(/limit-danger/);
+  });
 });
