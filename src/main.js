@@ -2394,23 +2394,10 @@ let videoQuotesConfigMap = {};
 // ==========================================
 // Issue #3: Phase 2 完了までライブつぶやきおよび IDLE 独り言（固定 quotes の吹き出し表示を含む）を
 // 設定値の既定変更ではなく機能側で暫定無効化する。
-// 再有効化は Phase 2 完了後、Issue #1 Phase 3 のライブつぶやき動作確認をもって行う。
+// 注意: IDLE_MONOLOGUE_TEMP_DISABLED は checkIdleAction() 全体（プラグイン動画アクション含む）を停止するため、
+// Issue #1 Phase 3 でローカル動画配置を案内・動作確認する前に必ず解除（再有効化）すること。
 const LIVE_QUOTES_TEMP_DISABLED = true;
 const IDLE_MONOLOGUE_TEMP_DISABLED = true;
-
-function isLiveQuotesTempDisabled() {
-  if (typeof window !== 'undefined' && window.__GEMINI_TEST_OVERRIDE_ISSUE3_DISABLE__ === false) {
-    return false;
-  }
-  return LIVE_QUOTES_TEMP_DISABLED;
-}
-
-function isIdleMonologueTempDisabled() {
-  if (typeof window !== 'undefined' && window.__GEMINI_TEST_OVERRIDE_ISSUE3_DISABLE__ === false) {
-    return false;
-  }
-  return IDLE_MONOLOGUE_TEMP_DISABLED;
-}
 
 const LIVE_QUOTES_FENCE = '\x60\x60\x60';
 let liveQuotesPool = {
@@ -2506,7 +2493,7 @@ async function saveLiveQuotesPool() {
 
 function consumeOneLiveQuote() {
   // Issue #3: Phase 2 完了・Issue #1 Phase 3 動作確認まで暫定無効化
-  if (isLiveQuotesTempDisabled()) return null;
+  if (LIVE_QUOTES_TEMP_DISABLED) return null;
   pruneExpiredLiveQuotes();
   if (!liveQuotesPool.items || liveQuotesPool.items.length === 0) {
     return null;
@@ -2617,7 +2604,7 @@ function buildLiveQuotesWakePrompt(batchCount, timeSlot) {
 
 async function maybeTriggerLiveQuotesWake() {
   // Issue #3: Phase 2 完了・Issue #1 Phase 3 動作確認まで暫定無効化
-  if (isLiveQuotesTempDisabled()) return;
+  if (LIVE_QUOTES_TEMP_DISABLED) return;
 
   const lq = pluginSettings.live_quotes;
   // 1. 機能が有効である
@@ -3204,8 +3191,8 @@ function ensureActiveAvatarSlot() {
 
 // 放置時間・時間帯に応じた「気まぐれアクション（plugin フォルダ内動画の条件付きランダムピックアップ）」
 function checkIdleAction() {
-  // Issue #3: Phase 2 完了・Issue #1 Phase 3 動作確認まで暫定無効化（固定 quotes 吹き出し表示含む）
-  if (isIdleMonologueTempDisabled()) {
+  // Issue #3: Phase 2 完了・Issue #1 Phase 3 動作確認まで暫定無効化（固定 quotes 吹き出し表示および動画アクション含む）
+  if (IDLE_MONOLOGUE_TEMP_DISABLED) {
     return;
   }
   if (isSessionVisible || currentAvatarState !== 'idle' || isSpecialActionLocked) {
