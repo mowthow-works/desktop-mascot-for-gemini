@@ -35,12 +35,9 @@
             <h3>アバター情報</h3>
           </div>
           <div class="form-group">
-            <label for="input-avatar-name">現在のアバター名</label>
-            <div class="readonly-input-group">
-              <input type="text" id="input-avatar-name" readonly value="ラッキー">
-              <span class="badge-synced">Muse本体と自動同期</span>
-            </div>
-            <p class="form-hint">※アバター名は Gemini 本体のセッションから自動取得・同期されるため、本設定画面では変更できません。</p>
+            <label for="input-avatar-name">アバター名（ネームプレート表示）</label>
+            <input type="text" id="input-avatar-name" maxlength="24" value="Gemini" placeholder="例: Gemini">
+            <p class="form-hint">※マスコットのネームプレートに表示する名前を自由に設定できます（空欄の場合は「Gemini」）。</p>
           </div>
         </div>
 
@@ -242,7 +239,7 @@
             <div class="sound-toggle-row">
               <div class="sound-label-area">
                 <span class="sound-title">吹き出しの音声読み上げを有効にする</span>
-                <span class="form-hint">ひとりごと・タッチ反応・Muse返信を文単位で読み上げます（コード・URL・1000文字超は除外）</span>
+                <span class="form-hint">ひとりごと・タッチ反応・Gemini返信を文単位で読み上げます（コード・URL・1000文字超は除外）</span>
               </div>
               <label class="toggle-switch">
                 <input type="checkbox" id="toggle-tts-enabled">
@@ -529,10 +526,10 @@
 
       <!-- タブ2: 放置アクション ＆ セリフ -->
       <section class="tab-pane" id="tab-quotes">
-        <!-- Muse本体によるライブつぶやき生成（ウェイク方式） (Issue #37) -->
+        <!-- Gemini本体によるライブつぶやき生成（ウェイク方式） (Issue #37) -->
         <div class="card">
           <div class="card-header">
-            <h3>✨ Muse本体によるライブつぶやき生成（ウェイク方式）</h3>
+            <h3>✨ Gemini本体によるライブつぶやき生成（ウェイク方式）</h3>
           </div>
           <p class="card-desc">
             放置（IDLE）中にバックグラウンドで Gemini 本体に短い一言（<code>mascot-quotes</code>）をまとめて生成してもらい、マスコット本人の言葉として優先表示します。プールが空のときは下の固定セリフ（<code>quotes.json</code>）へ自動的にフォールバックします。
