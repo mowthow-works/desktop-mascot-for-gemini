@@ -58,7 +58,7 @@
 | :--- | :--- | :--- |
 | **改修量・回帰リスク** | **特大**：`src-tauri/src/lib.rs`（約 6,280 行）のプロセスグローバル静的変数 約 18 個、全約 60 個の Tauri コマンド引数、`src-tauri/src/mcp_server.rs` のランタイム／ジョブストア、ウィンドウラベル、クリック透過ループを全面マルチインスタンス化する必要がある | **小〜中**：1 プロセス＝1 プロバイダの前提を維持できる。起動時に `ProviderSpec` を確定し、コマンドや静的状態のほとんどをそのまま流用可能 |
 | **障害分離（片方の異常の波及）** | **弱い**：Rust バックエンドのパニック、Tokio ランタイムの詰まり、ブリッジロック停滞、設定 IO 異常がもう片方のマスコットへ直接波及する | **完全（OS プロセス境界）**：Gemini 側の障害・クラッシュ・フリーズが Muse 側へ波及しない（逆も同様）。片方だけ安全に再起動できる |
-| **プロファイル／WebView2 分離** | ウィンドウ生成時に各インスタンスの `data_directory` を明示指定して分離 | 起動時にプロバイダ別データフォルダを決定し、`main` / `session` 両ウィンドウへ `data_directory` を明示指定して完全分離（※要注意点あり、§2.3 参照） |
+| **プロファイル／WebView2 分離** | ウィンドウ生成時に各インスタンスの `data_directory` を明示指定して分離 | 起動時にプロバイダ別データフォルダを決定し、`main` / `session` / `settings` 全 3 ウィンドウへ `data_directory` を明示指定して完全分離（※要注意点あり、§2.3 参照） |
 | **ホットキー分離（M / G）** | 1 プロセス内で 2 個のグローバルショートカット（`Ctrl+Shift+M` / `Ctrl+Shift+G`）を登録 | 各プロセスが自分のプロバイダ既定ホットキー（`Ctrl+Shift+M` / `Ctrl+Shift+G`）を独立登録。衝突なし |
 | **MCP ポート分離（18765 / 18766）** | 1 プロセス内で 2 本の `TcpListener` と 2 組の `JobStore` を管理する改修が必要 | 各プロセスが既存 `mcp_server.rs` をそのままプロバイダ別既定ポート（`18765` / `18766`）で起動 |
 | **アバター素材・設定の分離** | コマンドごとに `provider_id` を受け取りパス解決を分岐 | プロセス起動時に確定したデータフォルダ配下（`config.json`, `avatars/` 等）をそのまま参照 |
@@ -74,7 +74,7 @@
 
 ### 2.3 B案で必須となる技術設計（落とし穴対策）
 
-B案を安全に成立させるため、以下の 5 点を必須設計とする。
+B案を安全に成立させるため、以下の 7 点を必須設計とする。
 
 1. **`main` / `session` / `settings` 全ウィンドウの WebView2 データフォルダ明示分離（最重要）**
    - Tauri 2 で `src-tauri/tauri.conf.json` に静的な `main` ウィンドウを定義すると、同一 `identifier` の 2 プロセスが同じ既定 `EBWebView` フォルダ（`%LOCALAPPDATA%\<identifier>\EBWebView`）を取り合い、ロック競合や WebView2 初期化エラーの原因となる。また `settings` ウィンドウに `data_directory` を明示しないと、設定画面の WebView2 が既定領域で競合する穴が残る。
@@ -225,7 +225,7 @@ src-tauri/src/
 
 - **注入方式**：Rust 側で `bridge_core.js` と `ProviderSpec.bridge_adapter_js` を結合してセッション WebView へ注入する（`session` WebView へのゼロ・ケイパビリティ原則は不変）。
 - **Title Bridge 接頭辞の統一**：`__MUSE_*` / `__GEMINI_*` をプロバイダ非依存の `__MASCOT_BRIDGE__` / `__MASCOT_RES__` / `__MASCOT_CHUNK_READY__` / `__MASCOT_CHUNK__` / `__MASCOT_OPEN_URL__` へ統一する。
-- **アダプタ契約（必須インターフェース 11 メソッド）**：
+- **アダプタ契約（必須インターフェース 12 メソッド）**：
 
 | メソッド名 | 役割 | 戻り値契約（共通スキーマ） |
 | :--- | :--- | :--- |
@@ -239,7 +239,8 @@ src-tauri/src/
 | `inspectLatestMessage()` | デバッグ診断用スナップショット | 診断オブジェクト |
 | `sendMessage(text, options)` | 入力欄注入・送信・反映検証（自動再送禁止） | `{ success: true, verified: true, ... }` |
 | `fetchUsageLimit(passiveOnly, options)` | 利用枠またはモデル状態取得 | `{ plan_name, model_name, session_state, used_percent, remaining_percent, reset_text }` |
-| `checkChatReady(expectedUrl)` / `inspectReloadSafety()` | リロード前後・安全性判定 | `{ ready, urlMatched, sessionState, currentUrl }` / `{ isGenerating, hasDraft, isDialogOpen, ... }` |
+| `checkChatReady(expectedUrl)` | チャット画面の準備状態・URL 一致判定 | `{ ready, urlMatched, sessionState, currentUrl }` |
+| `inspectReloadSafety()` | 自動リロード実行前の DOM 安全性判定 | `{ isGenerating, hasDraft, draftLength, isDialogOpen, visibilityState, hasFocus, currentUrl }` |
 
 ### 4.4 設定画面（`src/settings.html` / `src/settings.js`）の切り分け
 
@@ -271,7 +272,7 @@ src-tauri/src/
 
 | プロバイダ | 通常モード（インストーラ版）の保存先 | ポータブルモード（`.exe` 隣に `portable.flag` または `avatars/` 配置時） |
 | :--- | :--- | :--- |
-| **Muse** (`--provider=muse` / 引数なし) | `%LOCALAPPDATA%\works.mowthow.muse.gadgets\` | `<exe_dir>\data\muse\`（既存互換：`<exe_dir>\avatars\` が直接存在する場合は Muse 領域として優先読込） |
+| **Muse** (`--provider=muse` / 引数なし) | `%LOCALAPPDATA%\works.mowthow.muse.gadgets\` | `<exe_dir>\data\muse\`（既存互換：`<exe_dir>\avatars\` または `<exe_dir>\gadget_config.json` が直下に存在する場合は、`avatars`・設定ファイルとも旧直下配置を Muse 領域として優先読込する） |
 | **Gemini** (`--provider=gemini`) | `%LOCALAPPDATA%\works.mowthow.gemini.gadgets\` | `<exe_dir>\data\gemini\` |
 
 各プロバイダフォルダ内部のファイル構成は両者で統一する：
@@ -395,7 +396,7 @@ stateDiagram-v2
    - `text_normalizer.py` に、感情タグや装飾記法（例：`[happy]`, `(笑)`, `【お知らせ】` 等の対象タグ仕様を定義）を旧モデル・VOICEVOX 等でそのまま読み上げないよう除去・正規化するフィルタを追加する。
 3. **優先度付き直列キュー（ブリッジ側集約）**
    - 優先度：`reply`（ユーザー返信：最優先） ＞ `notice`（システム通知・エラー・アップデート通知） ＞ `monologue`（独り言・ライブつぶやき・タッチ反応）。
-   - **鮮度切れ破棄（TTL）**：`monologue` はキュー待ち時間が **30 秒（既定 `max_wait_sec=30`）を超過したら合成せず破棄**（HTTP `408` または `204` / `{"skipped": "expired"}` を返却し、マスコット側は無音で通常継続）。
+   - **鮮度切れ破棄（TTL）**：`monologue` はキュー待ち時間が **30 秒（既定 `max_wait_sec=30`）を超過したら合成せず破棄** し、クライアント側での誤リトライを防ぐため **`HTTP 204 No Content`** を返却する（マスコット側は 204 を「鮮度切れスキップ」として扱い、無音で通常継続する）。
    - `priority` / `max_wait_sec` 未指定リクエストは既定 `reply`（または通常優先度）として従来通り処理する。
 4. **配布順非依存の互換契約**
    - **旧マスコット ＋ 新 LocalTTSBridge**：`text/plain` 送信でも従来通り既定ボイス・既定優先度で動作する。
@@ -450,7 +451,7 @@ TTS を無効（無音運用）にしている場合や TTS 再生調停とは�
 
 - **対象**：自動発火する独り言吹き出し（IDLE 放置アクション・ライブつぶやき）。※ユーザーへのチャット返信、手動クリック反応、エラー・チャレンジ警告通知は対象外（常に即表示）。
 - **排他・間引きルール（プロセス間共有クールダウン）**：
-  - 共有軽量ロックファイル（例：`%LOCALAPPDATA%\works.mowthow.muse.gadgets\shared_monologue_lease.json` または `%TEMP%\desktop_mascot_monologue_turn.json` ＋ Windows Named Mutex `Local\DesktopMascot_Monologue_Bubble`）に `{ "provider": "muse", "shown_at_epoch_ms": ..., "expires_at_epoch_ms": ... }` を記録する。
+  - 共有状態はプロバイダ中立の一時領域である **`%TEMP%\desktop_mascot_monologue_turn.json`** に一本化し、Windows Named Mutex `Local\DesktopMascot_Monologue_Bubble` で保護しつつ `{ "provider": "muse", "shown_at_epoch_ms": ..., "expires_at_epoch_ms": ... }` を記録する（一時クールダウン用途のため OS 再起動で消えて問題なく、特定プロバイダのデータフォルダへの間借りやポータブルモード時の揺れも発生しない）。
   - 片方が独り言吹き出しを発火する直前に共有状態を確認し、**もう片方の独り言表示中、または直前の独り言終了から共有クールダウン時間（既定 45 秒、設定または定数で調整可能）以内** であれば、今回の独り言発火を静かにスキップ（間引き）して次の IDLE 周期へ回す。
   - 共有ファイルが読めない・壊れている場合は通常通り発火へフォールバックし、独り言機能自体が詰まらないようにする。
 
@@ -458,7 +459,7 @@ TTS を無効（無音運用）にしている場合や TTS 再生調停とは�
 
 ## 8. 段階的合流ロードマップ（実装フェーズ計画）
 
-本設計書の合意後、実装は以下の 5 ステージで段階的に進める（最終本体は `muse-desktop-mascot`）。
+本設計書の合意後、実装は以下の 5 ステージで段階的に進める（最終本体は `desktop-mascot-for-muse`）。
 
 > **重要（Stage 2 単体リリースと様子見期間）**：既存ユーザーへの回帰リスクが最も高いのは **Stage 2（Muse 版への動的 `main` ウィンドウ導入＋`__MASCOT_*` ブリッジ分離＋安全ゲート導入）** である。Stage 2 は Gemini 合流（Stage 3）と混ぜず **Stage 2 単体でリリースし、既存 Muse 環境での一定期間の実運用・安定確認（様子見期間）を経てから Stage 3 へ進む**。
 
@@ -466,9 +467,9 @@ TTS を無効（無音運用）にしている場合や TTS 再生調停とは�
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage 0** *(本フェーズ)* | `desktop-mascot-for-gemini` | 合流設計書 `docs/MERGE_DESIGN.md` の策定・Muse レビュー・PR マージ | Muse 合意・ユーザー承認・PR 完了 | **可（影響なし）**：ドキュメントのみのためコード影響ゼロ |
 | **Stage 1** | `LocalTTSBridge` | `POST /tts` の `voice` / `caption` / `priority` / `max_wait_sec` 拡張、感情タグ除去正規化、優先度付き直列キュー、再生ターンリース API（`/acquire`・`/renew`・`/release`・バージイン対応、すべて後方互換） | `LocalTTSBridge` 単体テスト全通過＋旧マスコットからの後方互換動作確認 | **可（即時）**：`config.json` 互換維持。旧版 LocalTTSBridge へ戻しても新旧マスコット双方と動作 |
-| **Stage 2** | `muse-desktop-mascot` | ① `provider.rs`（`ProviderSpec::Muse`）導入 ② `session_bridge.js` を `bridge_core.js` + `adapters/muse_adapter.js`（`__MASCOT_*` 統一）へ分離 ③ 共通 `SendRateLimiter`・`ChallengeGate` 実装 ④ `main`/`session`/`settings` 全ウィンドウ動的 `data_directory` 明示分離 ⑤ STT/TTS 排他・独り言間引き・ボイス設定・ログ分離・多重起動前面化追加 | ① Muse 単体で既存 3 層テスト（`npm test`）全通過 ② **セッション画面リロード／再起動で新ブリッジ（`__MASCOT_*`）が確実に注入されること** ③ **旧設定・旧プロファイル（既存ログインセッション含む）のまま起動して壊れないこと** ④ **Stage 2 単体リリース＋実運用様子見期間で回帰なしを確認** | **可（即時）**：データフォルダパス据え置き、`gadget_config.json` / `setting.json` は追加フィールドのみで旧版は未知キーを無視して安全に読み込み可能 |
-| **Stage 3** | `muse-desktop-mascot` | ① `adapters/gemini_adapter.js` 合流 ② `ProviderSpec::Gemini`・`--provider=gemini` 引数・プロバイダ別多重起動防止＋前面化・プロバイダ別自動起動登録・更新チェック代表制 ③ Gemini 設定セクション（専用 Gem URL・手動アバター名・モデル表示）④ トレイ相互起動メニュー・インストーラショートカット 2 本 | 3 層自動テスト全通過＋**Muse / Gemini 2 マスコット同時起動の実機＆CUA GUI 検証**（TTS 優先度直列化・バージイン・STT 排他・独り言間引き・MCP 18765/18766 独立稼働・更新チェック非競合・レート制限・チャレンジ停止） | **可（即時）**：Muse / Gemini のデータフォルダは完全独立のため、Stage 2 版 Muse と旧独立版 Gemini へそのまま切り戻し可能 |
-| **Stage 4** | `muse-desktop-mascot` / `desktop-mascot-for-gemini` / 配布ページ | ① `README.md`・`docs/SPEC.md`・`docs/CUSTOMIZE.md`・公式配布ページへアカウント安全注意書きと 2 マスコット運用ガイドを反映 ② 正式名称確定後に表示名反映（**識別子・データフォルダ据え置き**） ③ `desktop-mascot-for-gemini` リポジトリへ統合先移行案内を記載 | リリース前チェックリスト全通過・Muse へリリース報告 | **可（条件付き）**：表示名のみ変更・識別子据え置きであれば即時ロールバック可（※万一識別子変更を行う場合は §5.2 のコピー＋旧残置ルールによりロールバック担保） |
+| **Stage 2** | `desktop-mascot-for-muse` | ① `provider.rs`（`ProviderSpec::Muse`）導入 ② `session_bridge.js` を `bridge_core.js` + `adapters/muse_adapter.js`（`__MASCOT_*` 統一）へ分離 ③ 共通 `SendRateLimiter`・`ChallengeGate` 実装 ④ `main`/`session`/`settings` 全ウィンドウ動的 `data_directory` 明示分離 ⑤ STT/TTS 排他・独り言間引き・ボイス設定・ログ分離・多重起動前面化追加 | ① Muse 単体で既存 3 層テスト（`npm test`）全通過 ② **セッション画面リロード／再起動で新ブリッジ（`__MASCOT_*`）が確実に注入されること** ③ **旧設定・旧プロファイル（既存ログインセッション含む）のまま起動して壊れないこと** ④ **Stage 2 単体リリース＋実運用様子見期間で回帰なしを確認** | **可（即時）**：データフォルダパス据え置き、`gadget_config.json` / `setting.json` は追加フィールドのみで旧版は未知キーを無視して安全に読み込み可能 |
+| **Stage 3** | `desktop-mascot-for-muse` | ① `adapters/gemini_adapter.js` 合流 ② `ProviderSpec::Gemini`・`--provider=gemini` 引数・プロバイダ別多重起動防止＋前面化・プロバイダ別自動起動登録・更新チェック代表制 ③ Gemini 設定セクション（専用 Gem URL・手動アバター名・モデル表示）④ トレイ相互起動メニュー・インストーラショートカット 2 本 | 3 層自動テスト全通過＋**Muse / Gemini 2 マスコット同時起動の実機＆CUA GUI 検証**（TTS 優先度直列化・バージイン・STT 排他・独り言間引き・MCP 18765/18766 独立稼働・更新チェック非競合・レート制限・チャレンジ停止） | **可（即時）**：Muse / Gemini のデータフォルダは完全独立のため、Stage 2 版 Muse と旧独立版 Gemini へそのまま切り戻し可能 |
+| **Stage 4** | `desktop-mascot-for-muse` / `desktop-mascot-for-gemini` / 配布ページ | ① `README.md`・`docs/SPEC.md`・`docs/CUSTOMIZE.md`・公式配布ページへアカウント安全注意書きと 2 マスコット運用ガイドを反映 ② 正式名称確定後に表示名反映（**識別子・データフォルダ据え置き**） ③ `desktop-mascot-for-gemini` リポジトリへ統合先移行案内を記載 | リリース前チェックリスト全通過・Muse へリリース報告 | **可（条件付き）**：表示名のみ変更・識別子据え置きであれば即時ロールバック可（※万一識別子変更を行う場合は §5.2 のコピー＋旧残置ルールによりロールバック担保） |
 
 - **任意オプション（Stage 2 着手前の最小 PoC）**：もし Muse 本体の改修に入る前に境界の妥当性を小規模検証したい場合のみ、`desktop-mascot-for-gemini` 側で `bridge_core.js` + `gemini_adapter.js` 分離の最小 PoC を行う選択肢を許容する（ただし二重メンテを避けるため、本格実装は Stage 2 の Muse 本体側で行う）。
 
